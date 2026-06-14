@@ -1,0 +1,86 @@
+{
+  "packet_fingerprint": "f2d8b1a7b394dcb3c405c24a63324332d1bba5b8f6efb2878f579ae01a6831a9",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 30,
+    "total_epochs": 34,
+    "current_epoch_index": 29
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[T] right but why why didnt multiplying by 8 work when she  had towers of 6",
+          "context": "[PREV] [S] you still get 1024 like over here | [CURR] [T] right but why why didnt multiplying by 8 work when she  had towers of 6 | [NEXT] [S] because because she wasnt so sure about going like this"
+        },
+        {
+          "utterance": "[T] which one of these diagrams is representing 5 of something compared to 2 of something",
+          "context": "[PREV] [T] were doing sentence one but which diagram could it be | [CURR] [T] which one of these diagrams is representing 5 of something compared to 2 of something | [NEXT] [S] diagram d"
+        },
+        {
+          "utterance": "[T] so how many times did you multiply  by 2",
+          "context": "[PREV] [T] and that gave you 8 | [CURR] [T] so how many times did you multiply  by 2 | [NEXT] [S] you multiplied the amount of times you"
+        },
+        {
+          "utterance": "[T] how can it be 280 when all is im doing is 7 times 10 to the power of 2",
+          "context": "[CURR] [T] how can it be 280 when all is im doing is 7 times 10 to the power of 2 | [NEXT] [T] im attaching how many zeros to 7"
+        },
+        {
+          "utterance": "[T] what is 8 divided by four",
+          "context": "[PREV] [T] if i have four people | [CURR] [T] what is 8 divided by four | [NEXT] [S] two"
+        },
+        {
+          "utterance": "[T] yes dog did 6  4 which is 10 and then multiplied by 2",
+          "context": "[PREV] [S] sorry he added first | [CURR] [T] yes dog did 6  4 which is 10 and then multiplied by 2 | [NEXT] [T] all right are you clearing out some of those cobwebs"
+        },
+        {
+          "utterance": "[T] what is 9 times 10 to the power of 2 everybody",
+          "context": "[PREV] [T] we know that 9 times 7 is 63 | [CURR] [T] what is 9 times 10 to the power of 2 everybody"
+        },
+        {
+          "utterance": "[T] total number is 48 divided by 8 what do you get when you divide 48 by 8",
+          "context": "[PREV] [T] i just want to show you something and youre going to write this down for each one for additional work space to show algorithm | [CURR] [T] total number is 48 divided by 8 what do you get when you divide 48 by 8 | [NEXT] [S] six"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[S] for eight it is twentysix",
+          "context": "[PREV] [S] ok for seven | [CURR] [S] for eight it is twentysix | [NEXT] [S] so for that i would add three that is twentynine"
+        },
+        {
+          "utterance": "[T] is that a five and two",
+          "context": "[PREV] [T] i think if we look back at your sailboat three the four so one and four sailboat three the one and four needed to connect with | [CURR] [T] is that a five and two | [NEXT] [T] put that right here"
+        },
+        {
+          "utterance": "[S] because youd have a half plus a half  youd get two",
+          "context": "[PREV] [S] because adding  it wouldnt work | [CURR] [S] because youd have a half plus a half  youd get two | [NEXT] [S] and what would that prove"
+        },
+        {
+          "utterance": "[S] she said four foot two",
+          "context": "[PREV] [S] wait five foot two | [CURR] [S] she said four foot two | [NEXT] [T] four foot two sorry"
+        },
+        {
+          "utterance": "[S] ok it is twentysix",
+          "context": "[PREV] [S] i know i know that s what i am saying | [CURR] [S] ok it is twentysix | [NEXT] [S] twentysix times ten i didn t even get one man"
+        },
+        {
+          "utterance": "[S] he has four and five halves",
+          "context": "[PREV] [T] so how many bananas does he have | [CURR] [S] he has four and five halves | [NEXT] [T] there you go"
+        },
+        {
+          "utterance": "[S] i said les than because three times one is three and",
+          "context": "[PREV] [T] all right and now im going to do abby is not here james the last one is three fourths times one half great than les than or equal too | [CURR] [S] i said les than because three times one is three and | [NEXT] [T] becomes eight"
+        },
+        {
+          "utterance": "[S] twentysix and four",
+          "context": "[PREV] [S] that s the same thing | [CURR] [S] twentysix and four | [NEXT] [T] ok who think that looks different"
+        }
+      ]
+    }
+  ]
+}

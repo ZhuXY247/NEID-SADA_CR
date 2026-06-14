@@ -675,6 +675,8 @@ class SADAModelManager:
 
         centroids = torch.tensor(np.stack(centroid_list, axis=0), dtype=torch.float32)
         centroids = nn.functional.normalize(centroids, dim=1)
+        if centroids.size(0) < n_unknown:
+            return _plain_kmeans()
         return torch.tensor(assignments, dtype=torch.long), centroids
 
 
@@ -691,6 +693,12 @@ class SADAModelManager:
 
         # 更新 epoch 到 cluster_refiner，用于文件名区分
         self.cluster_refiner.epoch = epoch
+
+        is_llm_refine_epoch = (
+            epoch != -1
+            and (epoch + 1) >= args.refine_start_epoch
+            and ((epoch + 1 - args.refine_start_epoch) % args.refine_every == 0)
+        )
 
         payload = None
         if not getattr(args, "distributed", False) or is_main_process():
@@ -744,7 +752,7 @@ class SADAModelManager:
                     # KMeans 结果直接作为 unknown 原型。warmup 期只需让原型跟上特征空间
                     # 漂移；LLM 语义重组留到 refine_start 之后再启动，届时特征已稳定且
                     # 看到的是新鲜结构而非漂移多轮的旧结构。
-                    skip_llm_refine = (epoch == -1) or ((epoch + 1) < args.refine_start_epoch)
+                    skip_llm_refine = not is_llm_refine_epoch
                     if skip_llm_refine:
                         refined_assignments = assignments
                         refined_centroids   = centroids
@@ -765,13 +773,14 @@ class SADAModelManager:
                         "packets": packets,
                         "summaries": summaries,
                     }
-
+        barrier()
         payload = rank0_broadcast_object(payload)
         if payload is None:
             return
 
         # 可视化在 broadcast 同步之后执行：所有 rank 都参与 DDP forward，rank 0 负责保存图片
-        self.visualize_Tsne(data, args, epoch=epoch)
+        if is_llm_refine_epoch:
+            self.visualize_Tsne(data, args, epoch=epoch)
 
         refined_centroids = payload["refined_centroids"].to(self.device)
         packets = payload["packets"]
@@ -1241,16 +1250,8 @@ class SADAModelManager:
                             f"(p50={_best_unknown.median():.3f},"
                             f"p80={torch.quantile(_best_unknown.float(),0.8):.3f})"
                         )
-            warmup_refresh_every = max(1, int(getattr(args, "warmup_refresh_every", 2)))
-            in_warmup = (epoch + 1) < args.refine_start_epoch
-            should_refresh_warmup = in_warmup and ((epoch + 1) % warmup_refresh_every == 0)
-
-            should_refresh = (
-                epoch + 1 >= args.refine_start_epoch
-                and ((epoch + 1 - args.refine_start_epoch) % args.refine_every == 0)
-            )
-            if should_refresh or should_refresh_warmup:
-                self.refresh_unknown_structure(args, data, proto_manager, epoch)
+            
+            self.refresh_unknown_structure(args, data, proto_manager, epoch)
 
             # 每个 epoch 结束都做一次 evaluation，方便观察训练曲线
             print(f"\n[Eval @ epoch {epoch + 1}]")

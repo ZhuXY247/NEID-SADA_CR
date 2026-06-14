@@ -75,7 +75,7 @@ def init_distributed_mode(args):
         dist.init_process_group(
             backend="nccl",
             init_method="env://",
-            timeout=datetime.timedelta(seconds=7200),
+            timeout=datetime.timedelta(seconds=43200),
         )
         dist.barrier()
         setup_for_distributed(args.rank == 0)

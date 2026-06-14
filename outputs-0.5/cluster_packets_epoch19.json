@@ -1,0 +1,197 @@
+{
+  "packet_fingerprint": "1a1d922facc679db004db774294d9d28bd92228a2b02c36c31a5c95851f75211",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 20,
+    "total_epochs": 34,
+    "current_epoch_index": 19
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[T] can you guys see what alex is doing",
+          "context": "[PREV] [T] now | [CURR] [T] can you guys see what alex is doing | [NEXT] [S] yeah"
+        },
+        {
+          "utterance": "[T] did you guys see what you did",
+          "context": "[PREV] [S] i knew i was missing something because i just realized that as soon as you put the as soon as you did the denominators i knew what i did wrong | [CURR] [T] did you guys see what you did | [NEXT] [S] yeah"
+        },
+        {
+          "utterance": "[T] did you all see what she did",
+          "context": "[PREV] [T] what did kelly  do here | [CURR] [T] did you all see what she did | [NEXT] [T] who can tell me  what kelly did"
+        },
+        {
+          "utterance": "[T] so how many of you guys realized the mistake you made",
+          "context": "[PREV] [T] okay | [CURR] [T] so how many of you guys realized the mistake you made | [NEXT] [T] what we did is we saw the first problem was addition"
+        },
+        {
+          "utterance": "[T] did you all hear what erik said",
+          "context": "[PREV] [T] jessica | [CURR] [T] did you all hear what erik said | [NEXT] [T] erik do  you want to say that one more time"
+        },
+        {
+          "utterance": "[T] do you guys all understand what she did",
+          "context": "[PREV] [T] thank you | [CURR] [T] do you guys all understand what she did | [NEXT] [S] yes"
+        },
+        {
+          "utterance": "[T] did someone at miguels table hear what paula said",
+          "context": "[PREV] [T] someone over at miguels table repeat what paula said | [CURR] [T] did someone at miguels table hear what paula said | [NEXT] [T] paula say it nice and loud and proud"
+        },
+        {
+          "utterance": "[T] okay so here who has not shared",
+          "context": "[PREV] [S] yes | [CURR] [T] okay so here who has not shared | [NEXT] [T] you two need to share"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[T] how about the blue triangle",
+          "context": "[PREV] [T] base is five height is six | [CURR] [T] how about the blue triangle | [NEXT] [S] same"
+        },
+        {
+          "utterance": "[S] its all those numbeteacher in the triangle",
+          "context": "[PREV] [S] i i really wasnt too sure | [CURR] [S] its all those numbeteacher in the triangle | [NEXT] [S] it had some kind of relationship and after you said that now it makes sense"
+        },
+        {
+          "utterance": "[T] are you closer to this yellow square lilian",
+          "context": "[PREV] [S] yeah | [CURR] [T] are you closer to this yellow square lilian | [NEXT] [S] closer to the one in the thousandths square"
+        },
+        {
+          "utterance": "[T] in this this row",
+          "context": "[PREV] [T] what was t one | [CURR] [T] in this this row | [NEXT] [S] five"
+        },
+        {
+          "utterance": "[T] two were we missing a denominator on number five",
+          "context": "[PREV] [S] two | [CURR] [T] two were we missing a denominator on number five | [NEXT] [S] no"
+        },
+        {
+          "utterance": "[T] 1000 so now lets look at the blue box",
+          "context": "[PREV] [S] 1000 | [CURR] [T] 1000 so now lets look at the blue box | [NEXT] [T] in the blue box what do we want to eat"
+        },
+        {
+          "utterance": "[S] can i see the row above that",
+          "context": "[PREV] [S] so itd be that | [CURR] [S] can i see the row above that | [NEXT] [S] and the row above this would be n minus one right"
+        },
+        {
+          "utterance": "[S] what about the purples",
+          "context": "[PREV] [T] oh ok | [CURR] [S] what about the purples | [NEXT] [S] how about the purples"
+        }
+      ]
+    },
+    {
+      "cluster_id": 2,
+      "representative": [
+        {
+          "utterance": "[S] if you do 52 you get 10 then you bring this one down here",
+          "context": "[PREV] [S] first im going to write the multiples and see if one is the same | [CURR] [S] if you do 52 you get 10 then you bring this one down here | [NEXT] [S] it took us two times to do it so were going to do 32 and 326"
+        },
+        {
+          "utterance": "[T] by 1 so youre going to write 1 five times",
+          "context": "[PREV] [S] 1 | [CURR] [T] by 1 so youre going to write 1 five times | [NEXT] [T] so time goes up consistently in our table which makes it easy to compare the distances"
+        },
+        {
+          "utterance": "[S] that is something like uh then you had to write this one no write it without brackets this one",
+          "context": "[PREV] [T] uh | [CURR] [S] that is something like uh then you had to write this one no write it without brackets this one | [NEXT] [T] right"
+        },
+        {
+          "utterance": "[S] division strategy for this one",
+          "context": "[PREV] [S] im confused already | [CURR] [S] division strategy for this one | [NEXT] [T] okay"
+        },
+        {
+          "utterance": "[T] seven more okay and i m going to write that this way",
+          "context": "[PREV] [S] seven more | [CURR] [T] seven more okay and i m going to write that this way | [NEXT] [T] those are really a little bit different"
+        },
+        {
+          "utterance": "[T] franc come up here and solve number 4",
+          "context": "[PREV] [T] thank you hannah | [CURR] [T] franc come up here and solve number 4 | [NEXT] [S] i would be delighted"
+        },
+        {
+          "utterance": "[S] michelle no because you still have to add the ending because if you  have like 3 here",
+          "context": "[PREV] [S] i mean that would make sense | [CURR] [S] michelle no because you still have to add the ending because if you  have like 3 here | [NEXT] [S] it s going to be 3 plus 3 plus 3 plus 3 plus 3  plus another three 3s"
+        },
+        {
+          "utterance": "[S] because you see i think  that you would start on the negative side",
+          "context": "[PREV] [S] alan thinks that i am placing four thirds and i am not | [CURR] [S] because you see i think  that you would start on the negative side | [NEXT] [S] like umm     for example you would probably start on the one third and right  between the one third   and the two thirds would be one third right   between the two thirds and the three thirds   would be two thirds and you see he thinks that when i add that there he thinks  that zero to one third is a fraction it is not"
+        }
+      ]
+    },
+    {
+      "cluster_id": 3,
+      "representative": [
+        {
+          "utterance": "[S] see if were  on the same",
+          "context": "[PREV] [S] lets see what it looks like | [CURR] [S] see if were  on the same | [NEXT] [S] this will be different"
+        },
+        {
+          "utterance": "[S] they were the same",
+          "context": "[PREV] [T] what happened with the measures of spread | [CURR] [S] they were the same | [NEXT] [T] make a conclusion"
+        },
+        {
+          "utterance": "[S] thats the same thing as if i divided it in eight pieces and that would be the same",
+          "context": "[PREV] [T] yes | [CURR] [S] thats the same thing as if i divided it in eight pieces and that would be the same | [NEXT] [T] well youre making a mistake because that would still be this yes"
+        },
+        {
+          "utterance": "[S] they did the same  model",
+          "context": "[PREV] [S] andrew  did the same andrew did the same model | [CURR] [S] they did the same  model | [NEXT] [S] ok this is what you do"
+        },
+        {
+          "utterance": "[S] they did the same model",
+          "context": "[CURR] [S] they did the same model | [NEXT] [S] ok this is what you do"
+        },
+        {
+          "utterance": "[S] it doesnt match",
+          "context": "[PREV] [S] because it does not match the data | [CURR] [S] it doesnt match | [NEXT] [T] good"
+        },
+        {
+          "utterance": "[S] we both have the same",
+          "context": "[PREV] [T] i think your picture will double in size because you are doubling both the x and y coordinates to make it look bigger | [CURR] [S] we both have the same | [NEXT] [T] okay so you both have the same"
+        },
+        {
+          "utterance": "[S] well thats the exact same thing we did",
+          "context": "[PREV] [T] you might want to study you might want to study andrews model  to see what you have to do to make it bigger | [CURR] [S] well thats the exact same thing we did | [NEXT] [S] we did two oranges and a  purple"
+        }
+      ]
+    },
+    {
+      "cluster_id": 4,
+      "representative": [
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] id be over   the total possibilities of two like two   two colors and five things | [CURR] [S] yeah | [NEXT] [S] it wouldnt   they wouldnt be over the whole thing like a seven"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] or   so   total eight | [CURR] [S] yeah | [NEXT] [S] and then uh six"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] is that a seven | [CURR] [S] yeah | [NEXT] [S] with a winning"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] but the fourth one it could be either one unless one of these two were all three | [CURR] [S] yeah | [NEXT] [S] thats what i was trying to"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] and then for the next one even if it is b it could be a or s again | [CURR] [S] yeah | [NEXT] [S] so right now even if it could be s b b or a  a a"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] for the next one it could be a or b too | [CURR] [S] yeah | [NEXT] [S] and then for the next one even if it is b it could be a or s again"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] you know what i mean | [CURR] [S] yeah | [NEXT] [S] exactly"
+        },
+        {
+          "utterance": "[S] yeah",
+          "context": "[PREV] [S] you know what im saying | [CURR] [S] yeah | [NEXT] [S] i dont know if thats right but   are you going to write them all out"
+        }
+      ]
+    }
+  ]
+}

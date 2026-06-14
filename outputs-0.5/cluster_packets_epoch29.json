@@ -1,0 +1,197 @@
+{
+  "packet_fingerprint": "a9ce0bc8371e959e66840bf3635d0a3a56c0b4c75c6c40129c9769a6436db8f6",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 30,
+    "total_epochs": 34,
+    "current_epoch_index": 29
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[S] then you have to make the thirds bigger or not have  another",
+          "context": "[PREV] [S] now three thirds you cannot have any more thirds or  you would have four thirds | [CURR] [S] then you have to make the thirds bigger or not have  another | [NEXT] [S] you can only have three thirds"
+        },
+        {
+          "utterance": "[T] what size is common to both of them",
+          "context": "[PREV] [T] so you figured it out | [CURR] [T] what size is common to both of them | [NEXT] [S] sixths"
+        },
+        {
+          "utterance": "[S] because you take one off the bottom and one off the top  you might have another that is same as that",
+          "context": "[PREV] [T] why do you  think so | [CURR] [S] because you take one off the bottom and one off the top  you might have another that is same as that | [NEXT] [S] and then you  have to make like things that you cant use them because its  a match and they have to be different"
+        },
+        {
+          "utterance": "[T] i  agree with you you re saying that two thirds is still bigger  but it it bigger by a different thing",
+          "context": "[PREV] [T] as to how much bigger | [CURR] [T] i  agree with you you re saying that two thirds is still bigger  but it it bigger by a different thing | [NEXT] [S] well"
+        },
+        {
+          "utterance": "[T] i agree with you  you re saying that two thirds is still bigger but it it bigger by a  different thing",
+          "context": "[PREV] [T] as to how much bigger | [CURR] [T] i agree with you  you re saying that two thirds is still bigger but it it bigger by a  different thing | [NEXT] [S] well"
+        },
+        {
+          "utterance": "[T] did anybody get something that was way  different",
+          "context": "[PREV] [S] yeah | [CURR] [T] did anybody get something that was way  different | [NEXT] [T] no"
+        },
+        {
+          "utterance": "[S] so its going to be less than one  itself",
+          "context": "[PREV] [S] and its a fraction its less than one | [CURR] [S] so its going to be less than one  itself | [NEXT] [T] exactly"
+        },
+        {
+          "utterance": "[S] probably if you used another one  another two you could fill in that with more  purples and using more reds too",
+          "context": "[PREV] [S] so one of those  filled in  the gap | [CURR] [S] probably if you used another one  another two you could fill in that with more  purples and using more reds too | [NEXT] [T] interesting"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[T] 30 45 60 you could do that",
+          "context": "[PREV] [S] yes | [CURR] [T] 30 45 60 you could do that | [NEXT] [T] if i gave you a blank one of these"
+        },
+        {
+          "utterance": "[S] i need to reproduce that",
+          "context": "[PREV] [T] are you done | [CURR] [S] i need to reproduce that | [NEXT] [T] good"
+        },
+        {
+          "utterance": "[T] is there any there any other way you can show that",
+          "context": "[PREV] [S] did you do this | [CURR] [T] is there any there any other way you can show that | [NEXT] [S] i do"
+        },
+        {
+          "utterance": "[T] yes so whichever way you like you can solve it that way",
+          "context": "[PREV] [S] yes | [CURR] [T] yes so whichever way you like you can solve it that way | [NEXT] [T] all right with your table group i want you to solve number two and then go on to number three four five and six"
+        },
+        {
+          "utterance": "[T] if you didnt hear lucy she said that we could take the number 60 we can add 2 and show that that can happen",
+          "context": "[PREV] [T] okay | [CURR] [T] if you didnt hear lucy she said that we could take the number 60 we can add 2 and show that that can happen | [NEXT] [T] now thats a good start"
+        },
+        {
+          "utterance": "[S] i know how to make it a true statement with whole numbers",
+          "context": "[PREV] [S] yeah you tell us | [CURR] [S] i know how to make it a true statement with whole numbers | [NEXT] [S] please"
+        },
+        {
+          "utterance": "[T] now well is there any method to find it thats simpler",
+          "context": "[PREV] [T] hm | [CURR] [T] now well is there any method to find it thats simpler | [NEXT] [T] can you please find that"
+        },
+        {
+          "utterance": "[S] but didnt you simplify it",
+          "context": "[PREV] [T] no because in our original recipe it calls for three cups of pasta and six ounces of tuna | [CURR] [S] but didnt you simplify it | [NEXT] [T] yeah how would you simplify it"
+        }
+      ]
+    },
+    {
+      "cluster_id": 2,
+      "representative": [
+        {
+          "utterance": "[T] what should your maximum value be on your ordered value bar graph",
+          "context": "[PREV] [S] wait which one is it | [CURR] [T] what should your maximum value be on your ordered value bar graph | [NEXT] [T] four and whats the maximum value showing you"
+        },
+        {
+          "utterance": "[T] monique what is our missing denominator in number two",
+          "context": "[PREV] [T] alright number two lets go through the rest fairly quickly | [CURR] [T] monique what is our missing denominator in number two | [NEXT] [S] 12"
+        },
+        {
+          "utterance": "[T] so we know what is the area of our large square",
+          "context": "[PREV] [T] so theyre just saying one unit for us | [CURR] [T] so we know what is the area of our large square | [NEXT] [T] we know the area of our large square is is what"
+        },
+        {
+          "utterance": "[T] so what am i multiplying in my final rectangle",
+          "context": "[PREV] [T] because this side is equal to 50 which means the adjacent side is equal to 50 | [CURR] [T] so what am i multiplying in my final rectangle | [NEXT] [S] 90 timesn50"
+        },
+        {
+          "utterance": "[T] four and whats the maximum value showing you",
+          "context": "[PREV] [T] what should your maximum value be on your ordered value bar graph | [CURR] [T] four and whats the maximum value showing you | [NEXT] [S] six"
+        },
+        {
+          "utterance": "[T] can you draw your rectangle",
+          "context": "[PREV] [T] put this one right here | [CURR] [T] can you draw your rectangle | [NEXT] [S] yes"
+        },
+        {
+          "utterance": "[T] now can we figure out our perimeter",
+          "context": "[PREV] [T] six inches | [CURR] [T] now can we figure out our perimeter | [NEXT] [T] yes"
+        },
+        {
+          "utterance": "[T] whats your denominator now",
+          "context": "[PREV] [S] you multiply the denominator of the casserole | [CURR] [T] whats your denominator now | [NEXT] [T] if you multiply your numerator it does match"
+        }
+      ]
+    },
+    {
+      "cluster_id": 3,
+      "representative": [
+        {
+          "utterance": "[S] it is box times two but it is plus five",
+          "context": "[PREV] [T] matt | [CURR] [S] it is box times two but it is plus five | [NEXT] [S] what s the first number on  the right"
+        },
+        {
+          "utterance": "[T] 40 plus eight is",
+          "context": "[PREV] [T] so now i can add these up right | [CURR] [T] 40 plus eight is"
+        },
+        {
+          "utterance": "[T] 16 because eight plus eight is",
+          "context": "[CURR] [T] 16 because eight plus eight is"
+        },
+        {
+          "utterance": "[T] eight plus nine is",
+          "context": "[PREV] [T] so we would add those together | [CURR] [T] eight plus nine is"
+        },
+        {
+          "utterance": "[S] eighteen plus seven is",
+          "context": "[PREV] [S] two times nine is 18 | [CURR] [S] eighteen plus seven is | [NEXT] [T] twentyfive"
+        },
+        {
+          "utterance": "[S] but she did 10 plus one equals 11",
+          "context": "[PREV] [S] and then plus one would be four | [CURR] [S] but she did 10 plus one equals 11 | [NEXT] [T] okay"
+        },
+        {
+          "utterance": "[T] this one should have four plus 10",
+          "context": "[PREV] [S] lets say its five plus 10 and thats 15 | [CURR] [T] this one should have four plus 10 | [NEXT] [S] no"
+        },
+        {
+          "utterance": "[S] then its three times two plus five equals eleven",
+          "context": "[PREV] [S] two times two plus five equals nine | [CURR] [S] then its three times two plus five equals eleven | [NEXT] [S] and the pattern is five plus two is seven plus two is nine plus two is  eleven plus two is thirteen"
+        }
+      ]
+    },
+    {
+      "cluster_id": 4,
+      "representative": [
+        {
+          "utterance": "[T] yeah percentage absolutely",
+          "context": "[PREV] [S] i was going to say pretty much the cent for percentage | [CURR] [T] yeah percentage absolutely | [NEXT] [T] you might also have heard a centipede"
+        },
+        {
+          "utterance": "[T] yeah absolutely",
+          "context": "[PREV] [S] yeah | [CURR] [T] yeah absolutely | [NEXT] [T] okay so darnell now knowing that the denominator is the bottom number what would the denominator of my new fraction be"
+        },
+        {
+          "utterance": "[T] yeah absolutely",
+          "context": "[PREV] [S] yeah | [CURR] [T] yeah absolutely | [NEXT] [T] but were really talking about multiples of seven"
+        },
+        {
+          "utterance": "[S] i think so yeah",
+          "context": "[PREV] [T] so does it work out the same way zachs does | [CURR] [S] i think so yeah | [NEXT] [T] so think so explain your steps and do it"
+        },
+        {
+          "utterance": "[T] am i correct",
+          "context": "[PREV] [T] or even if my coordinate grid is three fourths and two thirds my points going to be in the wrong place if i didnt set it up right | [CURR] [T] am i correct | [NEXT] [T] there you go"
+        },
+        {
+          "utterance": "[T] am i correct",
+          "context": "[PREV] [T] in no way whatsoever is that easy | [CURR] [T] am i correct | [NEXT] [S] yes"
+        },
+        {
+          "utterance": "[T] am i correct",
+          "context": "[PREV] [T] this is where some of you made that mistake | [CURR] [T] am i correct | [NEXT] [S] yes"
+        },
+        {
+          "utterance": "[T] am i correct",
+          "context": "[PREV] [T] alright so you all should have this on your screen | [CURR] [T] am i correct | [NEXT] [T] everybodys got this on their screen theyre looking at this"
+        }
+      ]
+    }
+  ]
+}

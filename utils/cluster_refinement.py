@@ -1112,7 +1112,7 @@ class ClusterRefiner:
                 sims = torch.matmul(member_feats, norm_valid_centroids.T)  # (M, V)
                 nearest_valid_pos = torch.argmax(sims, dim=1)        # (M,)
                 for i, member_idx in enumerate(member_indices.cpu().tolist()):
-                    current_assignments[member_idx] = valid_ids[nearest_valid_pos[i].item()].item()
+                    current_assignments[member_idx] = int(valid_ids[nearest_valid_pos[i].item()])
 
             # 压缩 id：只保留 valid_ids，重新映射为连续 0..len(valid_ids)-1
             old_to_new = {old: new for new, old in enumerate(valid_ids)}

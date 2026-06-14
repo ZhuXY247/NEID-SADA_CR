@@ -1,0 +1,24 @@
+{
+  "packet_fingerprint": "66b00a7310bbccd1c61fee066efe93ce1df9f6ade36518a8b471be59476dedc3",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "epoch": 19,
+  "current_epoch": 20,
+  "total_epochs": 34,
+  "decisions": [
+    {
+      "cluster_id": 0,
+      "decision": "split",
+      "target_cluster_id": null,
+      "summary": "Cluster 0's representative utterances mix student utterances sharing mathematical answers, calculations, and initial thoughts, plus teacher utterances performing distinct functions including repeating student answers, confirming answers, and reading problem statements, so it contains multiple incoherent discourse functions.",
+      "confidence": "strong"
+    },
+    {
+      "cluster_id": 1,
+      "decision": "split",
+      "target_cluster_id": null,
+      "summary": "The representative utterances of cluster 1 include multiple distinct discourse functions: student utterances sharing calculation steps and mathematical reasoning, student utterances expressing confusion about the problem, and teacher utterances prompting students and asking content-based questions.",
+      "confidence": "strong"
+    }
+  ]
+}

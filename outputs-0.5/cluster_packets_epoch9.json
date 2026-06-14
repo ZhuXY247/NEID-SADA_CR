@@ -1,0 +1,77 @@
+{
+  "packet_fingerprint": "6023a381ef4c21b030b72b13e215b2f979342770fca94c9174e926ea2b78f6c2",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 10,
+    "total_epochs": 34,
+    "current_epoch_index": 9
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[S] how many pets each one of them have",
+          "context": "[PREV] [T] what information do i now know josie | [CURR] [S] how many pets each one of them have | [NEXT] [T] how many pets each one of them have"
+        },
+        {
+          "utterance": "[T] how many pets each one of them have",
+          "context": "[PREV] [S] how many pets each one of them have | [CURR] [T] how many pets each one of them have | [NEXT] [T] now i could give you this"
+        },
+        {
+          "utterance": "[S] how many pets do you have",
+          "context": "[PREV] [T] raise your hand if youre going first | [CURR] [S] how many pets do you have | [NEXT] [S] one"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[T] and five halves how many bananas does mojo have",
+          "context": "[PREV] [T] if the monkey has two whole bananas | [CURR] [T] and five halves how many bananas does mojo have | [NEXT] [S] oh i thought it meant five half bananas so like five bananas split in half"
+        },
+        {
+          "utterance": "[T] so how many bananas does he have",
+          "context": "[PREV] [T] yeah | [CURR] [T] so how many bananas does he have | [NEXT] [S] he has four and five halves"
+        },
+        {
+          "utterance": "[T] david in one recipe how much salt do they need  for one recipe",
+          "context": "[PREV] [T] hes not giving up | [CURR] [T] david in one recipe how much salt do they need  for one recipe | [NEXT] [S] onefourth"
+        }
+      ]
+    },
+    {
+      "cluster_id": 2,
+      "representative": [
+        {
+          "utterance": "[T] so how much did he pay",
+          "context": "[PREV] [T] yeah | [CURR] [T] so how much did he pay"
+        },
+        {
+          "utterance": "[S] how much he paid per ticket",
+          "context": "[PREV] [T] westin what is some important information about diego that we should pay attention to | [CURR] [S] how much he paid per ticket | [NEXT] [T] yeah"
+        }
+      ]
+    },
+    {
+      "cluster_id": 3,
+      "representative": [
+        {
+          "utterance": "[T] so if im trying to reach that 16  000 how many calories am i going to have to burn each day to meet my goal",
+          "context": "[PREV] [T] so today is the day and i havent gone to work out yet today | [CURR] [T] so if im trying to reach that 16  000 how many calories am i going to have to burn each day to meet my goal | [NEXT] [T] this is where you put that pencil"
+        }
+      ]
+    },
+    {
+      "cluster_id": 4,
+      "representative": [
+        {
+          "utterance": "[T] in the blue box what do we want to eat",
+          "context": "[PREV] [T] 1000 so now lets look at the blue box | [CURR] [T] in the blue box what do we want to eat | [NEXT] [T] leslie"
+        }
+      ]
+    }
+  ]
+}
