@@ -280,5 +280,39 @@ def init_model():
                         help="[DEPRECATED] 反塌缩频率惩罚权重。已停用，保留仅为脚本兼容。")
     parser.add_argument("--margin_scale", type=float, default=2,
                         help="[DEPRECATED] 反塌缩惩罚 margin 缩放。已停用，保留仅为脚本兼容。")
-        
+     # ============ 参数化原型 + 长尾自适应（新增） ============
+    parser.add_argument("--sup_weight", type=float, default=0.35,
+                        help="监督损失权重（SimGCD）；cluster/repr 分支按 (1-sup_weight) 加权")
+    parser.add_argument("--memax_weight", type=float, default=2.0,
+                        help="边际熵正则权重（SimGCD me_max / ProtoGCD entropy_reg），防类别塌缩")
+    parser.add_argument("--proto_sep_weight", type=float, default=1.0,
+                        help="原型分离损失权重（ProtoGCD prototype_separation_loss），解决子空间不分离")
+    parser.add_argument("--student_temp", type=float, default=0.1,
+                        help="自蒸馏 student 温度 / 监督 CE logits 缩放温度（SimGCD）")
+    parser.add_argument("--warmup_teacher_temp", type=float, default=0.07,
+                        help="自蒸馏 teacher 起始温度（SimGCD）")
+    parser.add_argument("--teacher_temp", type=float, default=0.04,
+                        help="自蒸馏 teacher 终止温度（SimGCD）")
+    parser.add_argument("--warmup_teacher_temp_epochs", type=int, default=10,
+                        help="teacher 温度退火 epoch 数（SimGCD）；num_train_epochs 较短时建议设为其 1/3 左右")
+    parser.add_argument("--temp_memax", type=float, default=0.1,
+                        help="me_max 与 proto_sep 的 softmax 温度（SimGCD/ProtoGCD temp_logits）")
+    parser.add_argument("--stage1_epochs", type=int, default=8,
+                        help="长尾 stage1：仅建立基础结构，均匀 me_max，不补采不加权")
+    parser.add_argument("--stage2_epochs", type=int, default=6,
+                        help="长尾 stage2：启动操作A补采（若开），仍用均匀 me_max")
+    parser.add_argument("--alpha_reweight", type=float, default=0.4,
+                        help="操作B 反频率加权指数 (n_max/n_k)^alpha")
+    parser.add_argument("--min_count_ratio", type=float, default=0.5,
+                        help="少数原型判定：分配占比 < ratio * median 视为少数")
+    parser.add_argument("--target_smooth", type=float, default=0.3,
+                        help="自适应 me_max 目标分布与均匀分布的平滑混合系数")
+    parser.add_argument("--enable_reweighting", type=int, default=1,
+                        help="操作B（损失级反频率加权）：1=开 0=关")
+    parser.add_argument("--enable_resampling", type=int, default=0,
+                        help="操作A（批级补采样）：1=开 0=关（默认关，开销与操作B有重叠）")
+    parser.add_argument("--adaptive_memax_target", type=int, default=1,
+                        help="自适应 me_max 目标（长尾）：1=开 0=用均匀先验（退回 SimGCD 行为）")
+    parser.add_argument("--visualize_refine", type=int, default=0,
+                        help="refine epoch 是否输出 UMAP 可视化：1=开 0=关")
     return parser

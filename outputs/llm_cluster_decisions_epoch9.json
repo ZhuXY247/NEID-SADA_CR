@@ -1,0 +1,45 @@
+{
+  "packet_fingerprint": "da08aa932c2591c8d52be62043de48a7bf1018bdbdc009b1749fe66df8a3df2d",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "epoch": 9,
+  "current_epoch": 10,
+  "total_epochs": 34,
+  "decisions": [
+    {
+      "cluster_id": 0,
+      "decision": "keep",
+      "target_cluster_id": null,
+      "summary": "All representative utterances in cluster 0 consist of teacher and student questions eliciting immediate factual responses including vocabulary recall, yes/no checks, item counts, and listing of assigned problems, forming a single coherent discourse function.",
+      "confidence": "weak"
+    },
+    {
+      "cluster_id": 1,
+      "decision": "keep",
+      "target_cluster_id": null,
+      "summary": "All representative utterances in cluster 1 involve students responding with 'positive' to polarity prompts and teachers confirming those positive responses, forming a single consistent discourse function with clear functional differentiation from other clusters.",
+      "confidence": "strong"
+    },
+    {
+      "cluster_id": 2,
+      "decision": "keep",
+      "target_cluster_id": null,
+      "summary": "All representative utterances in cluster 2 focus on eliciting or stating quantitative counts of data points, people, tennis balls, batches, and total amounts, forming a single coherent discourse function.",
+      "confidence": "strong"
+    },
+    {
+      "cluster_id": 3,
+      "decision": "keep",
+      "target_cluster_id": null,
+      "summary": "All representative utterances in cluster 3 are students explaining their mathematical problem-solving methods, calculations, or reasoning, forming a single coherent discourse function.",
+      "confidence": "weak"
+    },
+    {
+      "cluster_id": 4,
+      "decision": "keep",
+      "target_cluster_id": null,
+      "summary": "All representative utterances in cluster 4 consist of teacher questions eliciting analytical, interpretive, or reflective student responses including recalling prior lesson content, analyzing data trends, justifying answers, sharing work processes, and identifying problem solutions, forming a single coherent discourse function.",
+      "confidence": "strong"
+    }
+  ]
+}

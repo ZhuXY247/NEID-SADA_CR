@@ -1,0 +1,197 @@
+{
+  "packet_fingerprint": "84d0f50bf97ad3a348265c4b430499b02c8880612145382c35b87c96bb89dabf",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 20,
+    "total_epochs": 34,
+    "current_epoch_index": 19
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[T] what did the calculator show you",
+          "context": "[PREV] [T] so did you enter it in the calculator correctly marcela | [CURR] [T] what did the calculator show you | [NEXT] [S] six point eight  nine four"
+        },
+        {
+          "utterance": "[T] you want me to show you",
+          "context": "[PREV] [T] you want to know whats on the test | [CURR] [T] you want me to show you | [NEXT] [T] dont tell the other ts that im going to show you whats on the test"
+        },
+        {
+          "utterance": "[T] why don t you show me",
+          "context": "[PREV] [S] yeah so if you put that up to | [CURR] [T] why don t you show me | [NEXT] [T] ok why don t you show me what you just did"
+        },
+        {
+          "utterance": "[T] i know but how could you prove it using the picture",
+          "context": "[PREV] [S] ones wider and ones | [CURR] [T] i know but how could you prove it using the picture | [NEXT] [T] look at the picture"
+        },
+        {
+          "utterance": "[T] paula will you come up and draw your tape diagram",
+          "context": "[PREV] [T] kids who have shared a lot today already | [CURR] [T] paula will you come up and draw your tape diagram | [NEXT] [S] it is fair"
+        },
+        {
+          "utterance": "[T] why dont you show me",
+          "context": "[PREV] [T] how could you | [CURR] [T] why dont you show me | [NEXT] [T] why dont you do it on your your whiteboard"
+        },
+        {
+          "utterance": "[T] how would i go about solving this using the class",
+          "context": "[PREV] [T] so well have something left over | [CURR] [T] how would i go about solving this using the class | [NEXT] [S] you would draw a picture"
+        },
+        {
+          "utterance": "[T] would you mind showing that under the document camera",
+          "context": "[PREV] [S] we got four and a half because we drew like  we all drew a rectangle and then we split it into two and we were able to split them all so they had four | [CURR] [T] would you mind showing that under the document camera | [NEXT] [T] ms koski maybe we could just go yes"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[S] eleven fs",
+          "context": "[PREV] [S] six | [CURR] [S] eleven fs | [NEXT] [S] oh no here it says minus"
+        },
+        {
+          "utterance": "[T] 1 x32",
+          "context": "[PREV] [S] 1 x 32 | [CURR] [T] 1 x32 | [NEXT] [T] why do you think she multiplied by 32"
+        },
+        {
+          "utterance": "[S] i actually think its gcf now",
+          "context": "[PREV] [T] and why did you think this was lcm | [CURR] [S] i actually think its gcf now | [NEXT] [T] oh tell us why"
+        },
+        {
+          "utterance": "[S] number one angle f",
+          "context": "[PREV] [T] okay | [CURR] [S] number one angle f | [NEXT] [T] yep"
+        },
+        {
+          "utterance": "[T] good six x squared minus",
+          "context": "[PREV] [S] six x squared | [CURR] [T] good six x squared minus | [NEXT] [S] is one x squared"
+        },
+        {
+          "utterance": "[T] histogram f",
+          "context": "[PREV] [T] um can i get a group who has a different situation for histogram f | [CURR] [T] histogram f | [NEXT] [T] did anyone feel good about f"
+        },
+        {
+          "utterance": "[S] thats minusing",
+          "context": "[PREV] [S] thats all the combinations | [CURR] [S] thats minusing | [NEXT] [S] you know how like theyre saying"
+        },
+        {
+          "utterance": "[S] whats 72   2",
+          "context": "[PREV] [S] okay | [CURR] [S] whats 72   2 | [NEXT] [T] whats 70"
+        }
+      ]
+    },
+    {
+      "cluster_id": 2,
+      "representative": [
+        {
+          "utterance": "[T] which part of the picture is the area",
+          "context": "[PREV] [T] gave you the area but can you prove it in the picture | [CURR] [T] which part of the picture is the area | [NEXT] [S] the length times width"
+        },
+        {
+          "utterance": "[S] because this is a whole in the ones place",
+          "context": "[PREV] [T] why | [CURR] [S] because this is a whole in the ones place | [NEXT] [T] okay"
+        },
+        {
+          "utterance": "[T] now it says well whats the area",
+          "context": "[PREV] [T] the only thing theyre asking you to do when you write an equation is actually write down five times eight | [CURR] [T] now it says well whats the area | [NEXT] [T] if this is a five by eight rectangle how many squares are in there"
+        },
+        {
+          "utterance": "[T] now it says well whats the area",
+          "context": "[PREV] [T] the only thing theyre asking you to do when you write an equation is actually write down five times eight | [CURR] [T] now it says well whats the area | [NEXT] [T] if this is a five by eight rectangle how many squares are in there"
+        },
+        {
+          "utterance": "[T] in every single one of these boxes how many pretzels would i have",
+          "context": "[PREV] [T] if there were 10 | [CURR] [T] in every single one of these boxes how many pretzels would i have | [NEXT] [T] 90 because 10 times nine equals 90"
+        },
+        {
+          "utterance": "[T] so then whats the area",
+          "context": "[PREV] [T] okay | [CURR] [T] so then whats the area | [NEXT] [S] three 16ths"
+        },
+        {
+          "utterance": "[S] he thought the perimeter was the area",
+          "context": "[PREV] [T] can you explain a little more | [CURR] [S] he thought the perimeter was the area | [NEXT] [T] he thought the perimeter was the area"
+        },
+        {
+          "utterance": "[T] he thought the perimeter was the area",
+          "context": "[PREV] [S] he thought the perimeter was the area | [CURR] [T] he thought the perimeter was the area | [NEXT] [T] can you tell me why 12 inches might be the perimeter"
+        }
+      ]
+    },
+    {
+      "cluster_id": 3,
+      "representative": [
+        {
+          "utterance": "[S] i know but im saying if you were taking like  6 and 1 you couldnt put 66s into 1",
+          "context": "[PREV] [S] no i mean no 1 divided by 16 when you  ha you would get 6 | [CURR] [S] i know but im saying if you were taking like  6 and 1 you couldnt put 66s into 1 | [NEXT] [S] no i never said that"
+        },
+        {
+          "utterance": "[S] because like if i draw a circle and then cut it into eight and only one its going to be really small",
+          "context": "[PREV] [T] how do you know that pedro | [CURR] [S] because like if i draw a circle and then cut it into eight and only one its going to be really small | [NEXT] [T] okay"
+        },
+        {
+          "utterance": "[T] so if we call red and orange 1 were  calling it the number name 1 youre saying  that it takes 12 of those little white ones to  equal up to the length of the orange and the  red",
+          "context": "[PREV] [T] ok | [CURR] [T] so if we call red and orange 1 were  calling it the number name 1 youre saying  that it takes 12 of those little white ones to  equal up to the length of the orange and the  red | [NEXT] [T] and so you would give  this the name 112"
+        },
+        {
+          "utterance": "[S] bruce erased it but we knew that 194 we knew that the rule is four less all of the rest so this would just be 190 and then we knew that five is more or less the score so we raised the one and two and then itll be 220",
+          "context": "[PREV] [S] i want to know how you got the estimates to tell | [CURR] [S] bruce erased it but we knew that 194 we knew that the rule is four less all of the rest so this would just be 190 and then we knew that five is more or less the score so we raised the one and two and then itll be 220 | [NEXT] [T] am i hearing you say that you did 190220 and thats how you got your estimate"
+        },
+        {
+          "utterance": "[S] and then for this one four times 10 to the power of three i know that there will be three zeroes on it so it will be 4000",
+          "context": "[PREV] [S] and when you divide something by 10 to the power of three it will be bigger than this because it well youre dividing it by a  greater number | [CURR] [S] and then for this one four times 10 to the power of three i know that there will be three zeroes on it so it will be 4000 | [NEXT] [S] and then for this one there will be four zeroes on it so it will be 30000"
+        },
+        {
+          "utterance": "[S] i knew that four times five is 20 and then i knew that there was one remaining so it would be four and onefifth",
+          "context": "[PREV] [T] and you are absolutely 100 right | [CURR] [S] i knew that four times five is 20 and then i knew that there was one remaining so it would be four and onefifth | [NEXT] [T] perfect"
+        },
+        {
+          "utterance": "[T] yes 10 times three so youd round the 11 down to 10 and then round this up to three and 10 times three equals 30 so we know that the decimal goes there",
+          "context": "[PREV] [S] 10 times three equals 30 | [CURR] [T] yes 10 times three so youd round the 11 down to 10 and then round this up to three and 10 times three equals 30 so we know that the decimal goes there | [NEXT] [T] you solve those problems and i notice that both of the factors in products have the same digits in the same order"
+        },
+        {
+          "utterance": "[S] and  so you cant possibly make one smaller because you wont be able  to fit it wont work because every one you make equals up equals  up to the orange and red",
+          "context": "[PREV] [S] we say that there was no more that you cant get a smaller one  because every one you use equals up to an orange and a red and  the secret is that every one has three purples and four greens | [CURR] [S] and  so you cant possibly make one smaller because you wont be able  to fit it wont work because every one you make equals up equals  up to the orange and red | [NEXT] [T] so youre telling me the six models that you made"
+        }
+      ]
+    },
+    {
+      "cluster_id": 4,
+      "representative": [
+        {
+          "utterance": "[T] all right so now the next one is describe what you think the new picture will look like be specific",
+          "context": "[PREV] [S] yes | [CURR] [T] all right so now the next one is describe what you think the new picture will look like be specific | [NEXT] [T] my rule write a rule that jake can use to make the picture of the book larger"
+        },
+        {
+          "utterance": "[T] who can talk to me about what we had noticed though once we created that book",
+          "context": "[PREV] [T] we had created a picture with a larger book | [CURR] [T] who can talk to me about what we had noticed though once we created that book | [NEXT] [T] who can talk to me about that"
+        },
+        {
+          "utterance": "[T] any other points of improvement in your own that you noticed after looking at the sample responses",
+          "context": "[PREV] [S] and that she shouldve added more vocabulary | [CURR] [T] any other points of improvement in your own that you noticed after looking at the sample responses | [NEXT] [T] eugene"
+        },
+        {
+          "utterance": "[T] celine what are the two things that were comparing with the ratio table",
+          "context": "[PREV] [T] that is so awesome that youre like im going to use a ratio table and i know how to set it up | [CURR] [T] celine what are the two things that were comparing with the ratio table | [NEXT] [S] were comparing two teaspoons of vanilla to five cups of flour"
+        },
+        {
+          "utterance": "[T] eden what are the two things that we are comparing for diego",
+          "context": "[PREV] [T] were going to start by making one for diego | [CURR] [T] eden what are the two things that we are comparing for diego | [NEXT] [S] price"
+        },
+        {
+          "utterance": "[T] what do you notice about what you just plotted",
+          "context": "[PREV] [T] now graph them | [CURR] [T] what do you notice about what you just plotted | [NEXT] [T] what do you notice about the points"
+        },
+        {
+          "utterance": "[T] the picture also does a really  well what do you notice about the picture",
+          "context": "[PREV] [T] what did you notice about the picture | [CURR] [T] the picture also does a really  well what do you notice about the picture | [NEXT] [S] so"
+        },
+        {
+          "utterance": "[T] take 30 seconds talk to your group and then were going to come back and kind of put up all the words we think of when we think of modeling",
+          "context": "[PREV] [T] maybe the first word that comes to my mind when i think modeling first word i think is  americas next top model  but when im relating it to math i think like maybe like a picture of something | [CURR] [T] take 30 seconds talk to your group and then were going to come back and kind of put up all the words we think of when we think of modeling | [NEXT] [T] 30 seconds"
+        }
+      ]
+    }
+  ]
+}

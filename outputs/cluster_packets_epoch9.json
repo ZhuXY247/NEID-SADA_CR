@@ -1,0 +1,197 @@
+{
+  "packet_fingerprint": "da08aa932c2591c8d52be62043de48a7bf1018bdbdc009b1749fe66df8a3df2d",
+  "dataset": "talkmoves",
+  "seed": 42,
+  "training_progress": {
+    "current_epoch": 10,
+    "total_epochs": 34,
+    "current_epoch_index": 9
+  },
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "representative": [
+        {
+          "utterance": "[T] so 7 to 10 how many rides have i taken",
+          "context": "[PREV] [T] im glad you guys got it done already | [CURR] [T] so 7 to 10 how many rides have i taken | [NEXT] [S] three"
+        },
+        {
+          "utterance": "[T] then 10 to 15 how many rides have i taken",
+          "context": "[PREV] [T] okay | [CURR] [T] then 10 to 15 how many rides have i taken | [NEXT] [S] five"
+        },
+        {
+          "utterance": "[T] because three marbles left can we fill up another bag of six",
+          "context": "[PREV] [S] we knew were done because | [CURR] [T] because three marbles left can we fill up another bag of six | [NEXT] [S] no"
+        },
+        {
+          "utterance": "[S] four already",
+          "context": "[PREV] [T] i  want you to hear this | [CURR] [S] four already | [NEXT] [S] so two from the brown  would be yellow"
+        },
+        {
+          "utterance": "[T] have you already solved at least one",
+          "context": "[PREV] [T] oh | [CURR] [T] have you already solved at least one | [NEXT] [S] okay"
+        },
+        {
+          "utterance": "[T] i want to see who can find a vocabulary word that weve used before on this paper",
+          "context": "[PREV] [T] thank you so much | [CURR] [T] i want to see who can find a vocabulary word that weve used before on this paper | [NEXT] [S] partitioned rectangles"
+        },
+        {
+          "utterance": "[T] could someone tell t2 what are the problems i ve  given you",
+          "context": "[PREV] [T] okay | [CURR] [T] could someone tell t2 what are the problems i ve  given you | [NEXT] [T] can someone explain to t2   you want to  call one someone t2"
+        },
+        {
+          "utterance": "[T] now heres the question have we multiplied this 60 by both of our possible numbers over here",
+          "context": "[PREV] [T] then we go from 40 jump over to six | [CURR] [T] now heres the question have we multiplied this 60 by both of our possible numbers over here | [NEXT] [T] have we done it"
+        }
+      ]
+    },
+    {
+      "cluster_id": 1,
+      "representative": [
+        {
+          "utterance": "[S] one yeah",
+          "context": "[PREV] [S] one | [CURR] [S] one yeah | [NEXT] [S] one"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] over here negative times negative whats my answer going to be | [CURR] [S] positive | [NEXT] [T] positive and then you just multiply your numbers and you get a 34"
+        },
+        {
+          "utterance": "[T] positive",
+          "context": "[PREV] [S] positive | [CURR] [T] positive | [NEXT] [T] so do you add it up or do you subtract it"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] so it is | [CURR] [S] positive | [NEXT] [T] positive"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] you have to go up or down | [CURR] [S] positive | [NEXT] [T] that means up or down"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] i am talking only about this point | [CURR] [S] positive | [NEXT] [T] it is positive because it lays above the axis"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] positive or negative | [CURR] [S] positive | [NEXT] [T] if you do 12   5 you should get 110"
+        },
+        {
+          "utterance": "[S] positive",
+          "context": "[PREV] [T] negative but in this one the number will be | [CURR] [S] positive | [NEXT] [T] positive fine"
+        }
+      ]
+    },
+    {
+      "cluster_id": 2,
+      "representative": [
+        {
+          "utterance": "[S] and we  could have the yellow  how many do you have so far",
+          "context": "[PREV] [S] so we got four | [CURR] [S] and we  could have the yellow  how many do you have so far | [NEXT] [S] four"
+        },
+        {
+          "utterance": "[T] how many batches is that",
+          "context": "[PREV] [T] youre going to have to think | [CURR] [T] how many batches is that | [NEXT] [T] how many  times am i going to multiply this recipe"
+        },
+        {
+          "utterance": "[S] the total amount that you have",
+          "context": "[PREV] [T] walker | [CURR] [S] the total amount that you have | [NEXT] [T] thats my numerator"
+        },
+        {
+          "utterance": "[S] how many balls are there",
+          "context": "[PREV] [S] each one has eight basketballs in them | [CURR] [S] how many balls are there | [NEXT] [T] okay"
+        },
+        {
+          "utterance": "[T] how many total people do you have",
+          "context": "[PREV] [T] this is not correct | [CURR] [T] how many total people do you have | [NEXT] [T] so how many miles are they running"
+        },
+        {
+          "utterance": "[T] we have how many pieces of data",
+          "context": "[PREV] [T] okay lets check this out guys | [CURR] [T] we have how many pieces of data | [NEXT] [S] 14"
+        },
+        {
+          "utterance": "[T] well how many pieces of data did i have all together",
+          "context": "[PREV] [S] what do you mean | [CURR] [T] well how many pieces of data did i have all together | [NEXT] [S] fortythree"
+        },
+        {
+          "utterance": "[T] so then how many tennis balls does don have",
+          "context": "[PREV] [S] yeah | [CURR] [T] so then how many tennis balls does don have | [NEXT] [S] four"
+        }
+      ]
+    },
+    {
+      "cluster_id": 3,
+      "representative": [
+        {
+          "utterance": "[S] because theres 28 for each 14 you take 28 over 28 over here you get one more 18 and you put it on each side and that will be 38",
+          "context": "[PREV] [S] the 14 leftover you split it into 28 and you put 28 | [CURR] [S] because theres 28 for each 14 you take 28 over 28 over here you get one more 18 and you put it on each side and that will be 38 | [NEXT] [T] 38"
+        },
+        {
+          "utterance": "[T] so what number when you divide it by two are or you find 50 of it you would get 9",
+          "context": "[PREV] [T] so that one we could also say 9 is half of what number | [CURR] [T] so what number when you divide it by two are or you find 50 of it you would get 9 | [NEXT] [T] what would that be"
+        },
+        {
+          "utterance": "[S] i agree and disagree because when i did this i added and i multiplied 8x22 then i did that answer from",
+          "context": "[PREV] [T] owen | [CURR] [S] i agree and disagree because when i did this i added and i multiplied 8x22 then i did that answer from | [NEXT] [T] im hearing two different ways to do this"
+        },
+        {
+          "utterance": "[S] so then you would take the 3 and you would multiply it by the 3 on top and that would be 9",
+          "context": "[PREV] [S] so first you would you would figure out 5 times what equals 15 and 5 times 3 equals 15 | [CURR] [S] so then you would take the 3 and you would multiply it by the 3 on top and that would be 9 | [NEXT] [S] so then 9 would be the out"
+        },
+        {
+          "utterance": "[S] whoever did the problem they could have like um they could have just added the 2 chocolate the 2 cups of chocolate and the 1 cup of cream which would have equaled 3 and then divided it by 9 which would which would actually for every you would get like 3 since 3  3 is 9 youd get 3 um 3s and for every 3 thered be like 2 cups of chocolate and thered be 1 cup of cream which would have eventually if youd have added up all the 2s you would have gotten  cups of chocolate",
+          "context": "[PREV] [T] and i see i know it begins with an a ashank | [CURR] [S] whoever did the problem they could have like um they could have just added the 2 chocolate the 2 cups of chocolate and the 1 cup of cream which would have equaled 3 and then divided it by 9 which would which would actually for every you would get like 3 since 3  3 is 9 youd get 3 um 3s and for every 3 thered be like 2 cups of chocolate and thered be 1 cup of cream which would have eventually if youd have added up all the 2s you would have gotten  cups of chocolate | [NEXT] [T] okay  he would have gotten what"
+        },
+        {
+          "utterance": "[S] so then 1 is given to cindy and 3 is given to valerie so 1 4 is given to cindy in each row",
+          "context": "[PREV] [T] im understanding now | [CURR] [S] so then 1 is given to cindy and 3 is given to valerie so 1 4 is given to cindy in each row | [NEXT] [T] for each row 1 of the 4 is given to cindy"
+        },
+        {
+          "utterance": "[S] i started  with addition i added to eight times then i added these two i got 16 so i put the six here to carry the one up there then i added the one",
+          "context": "[PREV] [T] alexander look up here | [CURR] [S] i started  with addition i added to eight times then i added these two i got 16 so i put the six here to carry the one up there then i added the one | [NEXT] [T] nice"
+        },
+        {
+          "utterance": "[S] so what i had to do was i  had to go and i had to say well whats 6 whats 7 whats  8 and whats 9 and times that times the last number i had",
+          "context": "[PREV] [S] but in order to  figure out 10 i was only up to 5 | [CURR] [S] so what i had to do was i  had to go and i had to say well whats 6 whats 7 whats  8 and whats 9 and times that times the last number i had | [NEXT] [T] well lets lets take a look at what you had here"
+        }
+      ]
+    },
+    {
+      "cluster_id": 4,
+      "representative": [
+        {
+          "utterance": "[T] what gave you your final number based on your what you saw from your sample",
+          "context": "[PREV] [T] okay so how did you determine your final number | [CURR] [T] what gave you your final number based on your what you saw from your sample | [NEXT] [S] so then i got online"
+        },
+        {
+          "utterance": "[T] well what did we say on both of those previous slides",
+          "context": "[PREV] [T] y intercept | [CURR] [T] well what did we say on both of those previous slides | [NEXT] [T] it was the x of zero right"
+        },
+        {
+          "utterance": "[T] well what did we say on both of those previous slides",
+          "context": "[PREV] [T] y intercept | [CURR] [T] well what did we say on both of those previous slides | [NEXT] [T] it was the x of zero right"
+        },
+        {
+          "utterance": "[T] what id like you to do is go back to number one and share  with me some of the things you did this morning",
+          "context": "[CURR] [T] what id like you to do is go back to number one and share  with me some of the things you did this morning | [NEXT] [T] stephanie  would you be kind enough to read the problem and tell me  what you did in your group and how you arrived at that  answer"
+        },
+        {
+          "utterance": "[T] what are you noticing for the first few examples",
+          "context": "[PREV] [T] what does that mean double | [CURR] [T] what are you noticing for the first few examples | [NEXT] [T] hunter"
+        },
+        {
+          "utterance": "[T] and if this fifth person comes along and touches every fifth locker which lockers victoria will be touched by the fifth person",
+          "context": "[PREV] [T] alright so now lets go to the fifth person | [CURR] [T] and if this fifth person comes along and touches every fifth locker which lockers victoria will be touched by the fifth person | [NEXT] [S] the fifth locker"
+        },
+        {
+          "utterance": "[T] what is it about the data that tells you they hit their growth spurt earlier",
+          "context": "[PREV] [T] no | [CURR] [T] what is it about the data that tells you they hit their growth spurt earlier | [NEXT] [T] why are you saying that"
+        },
+        {
+          "utterance": "[T] is cooper weird enough compared to the rest of the data to be considered an outlier",
+          "context": "[PREV] [S] no | [CURR] [T] is cooper weird enough compared to the rest of the data to be considered an outlier | [NEXT] [S] no"
+        }
+      ]
+    }
+  ]
+}

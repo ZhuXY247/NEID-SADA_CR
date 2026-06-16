@@ -47,7 +47,7 @@ class NoiseManager:
             num_heads=args.student_num_heads,
             num_layers=args.student_num_layers
         ).to(self.device)
-
+        self.teacher_model = self.teacher_model.to(self.device)
         self.teacher_model = wrap_model(self.teacher_model, self.device, distributed=getattr(args, "distributed", False))
         self.student_model = wrap_model(self.student_model, self.device, distributed=getattr(args, "distributed", False))
 

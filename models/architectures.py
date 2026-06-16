@@ -4,7 +4,8 @@ import torch.nn.functional as F
 from transformers import AutoModelForMaskedLM
 
 from utils.contrastive import SupConLoss
-
+from models.parametric_head import ParametricPrototypeHead
+# 若 models 为包内相对导入更稳妥，可改为：from .parametric_head import ParametricPrototypeHead
 
 """项目核心模型结构定义。"""
 
@@ -263,6 +264,8 @@ class CLBert(nn.Module):
         )
         self.num_labels = num_labels
         self.classifier = nn.Linear(hidden_size, num_labels).to(self.device)
+        # 参数化原型分类头（取代外部 PrototypeManager）；原型在 projection 空间（feat_dim 维）
+        self.prototype_head = ParametricPrototypeHead(feat_dim, num_labels)
         self.backbone.to(self.device)
         self.head.to(device)
 
@@ -281,7 +284,13 @@ class CLBert(nn.Module):
         outputs = self.backbone(**X, output_hidden_states=True, output_attentions=True)
         cls_embed = outputs.hidden_states[-1][:,0]
         features = F.normalize(self.head(cls_embed), dim=1)
+
         output_dir = {"features": features, "logits": self.classifier(cls_embed)}
+
+        proto_logits, prototypes = self.prototype_head(features)   # 余弦 logits + 归一化原型
+        output_dir["proto_logits"] = proto_logits
+        output_dir["prototypes"] = prototypes
+
         if output_hidden_states:
             output_dir["hidden_states"] = cls_embed
         if output_attentions:

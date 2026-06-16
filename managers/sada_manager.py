@@ -1,5 +1,3 @@
-"""阶段三：SADA 训练与评估管理器。"""
-
 import json
 import os
 import time
@@ -20,8 +18,7 @@ from threadpoolctl import threadpool_limits
 from models import CLBert
 from utils.build_ml import build_batch_whole_word_token_spans
 from utils.cluster_refinement import ClusterRefiner
-from utils.contrastive import PrototypeContrastiveLoss
-from utils.memory import PrototypeManager
+from utils.imbalance import AdaptiveImbalanceHandler
 from utils.output_paths import OutputPaths
 from utils.parallel import (
     DistributedWeightedSampler,
@@ -34,13 +31,29 @@ from utils.parallel import (
     unwrap_parallel_model,
     wrap_model,
 )
+from utils.parametric_losses import (
+    DistillLoss,
+    entropy_regularization_loss,
+    entropy_regularization_loss_with_target,
+    prototype_separation_loss,
+)
 from utils.tools import clustering_score, hungray_aligment, set_seed, view_generator
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
 class SADAModelManager:
-    """管理双视图对比学习、原型刷新、评估与结果保存。"""
+    """管理双视图对比学习、参数化原型聚类、评估与结果保存。
+
+    本版本将阶段三从「KMeans 质心 + 硬路由 + 伪标签监督」迁移到「参数化原型 + 软分配」：
+      - 原型 = CLBert.prototype_head 中 weight_norm 线性层的权重，随 backward 自动更新
+        （引用 SimGCD model.py DINOHead.last_layer / ProtoGCD models/model.py prototype_layer）；
+      - 每个样本经 softmax 对所有原型都有非零梯度，删除原 route_unlabeled_targets 的双门控；
+      - 新增 distill / me_max / prototype_separation 三项聚类损失；
+      - 长尾由 AdaptiveImbalanceHandler（操作A/B + 自适应 me_max 目标）处理；
+      - SACR（LLM 簇细化）保留为 refine_mode 消融，仅在 refine epoch 写回 unknown 原型，
+        不再每轮 KMeans 覆盖。
+    """
 
     def __init__(self, args, data, pretrained_model=None, student_model=None):
         """初始化阶段三训练所需模型、增强器与状态。"""
@@ -56,6 +69,7 @@ class SADAModelManager:
             num_labels=self.num_labels,
             feat_dim=args.feat_dim,
         )
+        self.model = self.model.to(self.device)
         self.model = wrap_model(self.model, self.device, distributed=getattr(args, "distributed", False))
 
         if not args.disable_pretrain:
@@ -79,11 +93,13 @@ class SADAModelManager:
         self.latest_cluster_packets = []
         self.train_dataloader = self.build_train_dataloader(args, data)
 
+        # 长尾自适应处理器，在 train() 中初始化（需要 epoch 调度信息）
+        self.imbalance = None
+
         # 追踪训练过程中的最佳评估结果
         self.best_eval_results = None
         # evaluation() 会在运行中更新该字段；先初始化避免首轮访问时报 AttributeError
         self.test_results = None
-
 
     def build_train_dataloader(self, args, data):
         """构建兼顾已标注与未标注样本的训练加载器。"""
@@ -126,282 +142,9 @@ class SADAModelManager:
         features, labels = self.get_features_labels(dataloader, model, args)
         return features, labels
 
-    def build_adjacency_mask(self, targets, pseudo_labels=None, pseudo_conf=None,
-                             data_inds=None, assignment_targets=None, assignment_confidence=None):
-        """根据标签构建对比学习邻接掩码，包含已标注样本的硬正例与无标签样本的软正例。
-
-        软正例来源：
-        1. pseudo_labels >= 0 的无标签样本视为已知类伪标签，与同类样本（含有标签）建立正连接；
-        2. assignment_targets >= 0 的无标签样本与同 cluster 其他样本建立正连接。
-
-        [修复1.3] 无标签连接恢复为置信度加权（此前被二值化）。
-        SupConLoss 内部对每个 anchor 做 (mask*log_prob).sum(1)/pos_count 归一化，
-        因此 conf 的绝对尺度被抵消、相对权重起作用——实现"按置信度加权平均各正例"。
-        低置信度的错误路由因此自动获得更小的拉近力度，避免错误结构被全力学习
-        进而放大训练震荡。对角线的 1 会被 SupConLoss 的 logits_mask 清零，不受影响。
-
-        Args:
-            targets:               当前 batch 真实标签 [batch_size]，-1 表示无标签。
-            pseudo_labels:         无标签样本已知类路由结果 [batch_size]，-1 表示未路由。
-            pseudo_conf:           对应置信度 [batch_size]，0 表示无效。
-            data_inds:             当前 batch 样本在 train_semi_dataset 中的全局索引（已不使用，保留兼容）。
-            assignment_targets:    无标签样本 unknown 路由结果 [batch_size]，全局原型索引，-1 表示未路由。
-            assignment_confidence: 对应置信度 [batch_size]，0 表示无效。
-        Returns:
-            adjacency: [batch_size, batch_size] 的软邻接矩阵，值域 [0, 1]。
-        """
-        batch_size = targets.size(0)
-        adjacency = torch.eye(batch_size, device=self.device)
-
-        # ── 1. 有标签样本：硬正例（原逻辑不变） ────────────────────────
-        labeled_mask = targets >= 0
-        if labeled_mask.any():
-            labeled_indices = torch.nonzero(labeled_mask, as_tuple=False).squeeze(-1).to(self.device)
-            labeled_targets = targets[labeled_indices]
-            same_class = torch.eq(labeled_targets.unsqueeze(0), labeled_targets.unsqueeze(1)).float()
-            adjacency[labeled_indices.unsqueeze(1), labeled_indices.unsqueeze(0)] = same_class
-            adjacency.fill_diagonal_(1.0)
-
-        # ── 2. pseudo_labels（已知类路由）软正例 ────────────────────────
-        # 策略：将 pseudo 样本与同类（真实有标签 OR 同 pseudo 类）样本建立软正例。
-        if pseudo_labels is not None and pseudo_conf is not None:
-            pseudo_mask = pseudo_labels >= 0          # [batch_size]，bool
-            if pseudo_mask.any():
-                # 索引必须在正确 device 上
-                pseudo_indices = torch.nonzero(pseudo_mask, as_tuple=False).squeeze(-1).to(self.device)
-                p_labels = pseudo_labels[pseudo_indices]    # [n_pseudo]
-                p_confs  = pseudo_conf[pseudo_indices]      # [n_pseudo], 已在 self.device 上
-
-                # pseudo 样本之间：同类按置信度加权连接
-                same_pseudo = torch.eq(p_labels.unsqueeze(0), p_labels.unsqueeze(1)).float()
-                # [修复1.3] 恢复置信度加权：conf 越高，正例拉近力度越大。
-                soft_pp = same_pseudo * torch.outer(p_confs, p_confs)
-                adjacency[
-                    pseudo_indices.unsqueeze(1),
-                    pseudo_indices.unsqueeze(0),
-                ] = torch.maximum(
-                    adjacency[pseudo_indices.unsqueeze(1), pseudo_indices.unsqueeze(0)],
-                    soft_pp,
-                )
-
-                # pseudo 样本 与 有标签样本：同类按置信度加权连接
-                if labeled_mask.any():
-                    labeled_indices = torch.nonzero(labeled_mask, as_tuple=False).squeeze(-1).to(self.device)
-                    labeled_targets = targets[labeled_indices]
-                    # 比较 pseudo 类与有标签类是否相同：[n_pseudo, n_labeled]
-                    same_pl = torch.eq(p_labels.unsqueeze(1), labeled_targets.unsqueeze(0)).float()
-                    # [修复1.3] 恢复置信度加权（有标签侧视为满置信，仅用 pseudo 侧 conf 调制）。
-                    conf_pl = p_confs.unsqueeze(1) * same_pl  # [n_pseudo, n_labeled]
-                    # 写入 pseudo→labeled 方向
-                    adjacency[
-                        pseudo_indices.unsqueeze(1),
-                        labeled_indices.unsqueeze(0),
-                    ] = torch.maximum(
-                        adjacency[pseudo_indices.unsqueeze(1), labeled_indices.unsqueeze(0)],
-                        conf_pl,
-                    )
-                    # 写入 labeled→pseudo 方向（对称）
-                    adjacency[
-                        labeled_indices.unsqueeze(1),
-                        pseudo_indices.unsqueeze(0),
-                    ] = torch.maximum(
-                        adjacency[labeled_indices.unsqueeze(1), pseudo_indices.unsqueeze(0)],
-                        conf_pl.T,
-                    )
-
-        # ── 3. assignment_targets（未知类路由）软正例 ───────────────────
-        # 使用当前 batch 实时路由结果，不再依赖跨 batch 的全局缓存。
-        # 策略：同 unknown cluster 的无标签样本按置信度加权互为正例。
-        if assignment_targets is not None and assignment_confidence is not None:
-            unlabeled_mask = targets < 0
-            # 已被 pseudo 路由的样本不参与 unknown 软正例（避免双重计数）
-            if pseudo_labels is not None:
-                unlabeled_mask = unlabeled_mask & (pseudo_labels < 0)
-            if unlabeled_mask.any():
-                ul_indices = torch.nonzero(unlabeled_mask, as_tuple=False).squeeze(-1).to(self.device)
-                cluster_ids  = assignment_targets[ul_indices]     # 全局原型索引，-1 表示未路由
-                cluster_conf = assignment_confidence[ul_indices]
-
-                assigned_mask = cluster_ids >= 0
-                if assigned_mask.sum() >= 2:
-                    a_local = ul_indices[assigned_mask]
-                    a_clust = cluster_ids[assigned_mask]
-                    a_conf  = cluster_conf[assigned_mask]
-
-                    same_cluster = torch.eq(
-                        a_clust.unsqueeze(0), a_clust.unsqueeze(1)
-                    ).float()
-                    # [修复1.3] 恢复置信度加权：unknown 路由本身噪声更大，
-                    # conf 加权能让高置信度簇成员主导原型学习。
-                    soft_uc = same_cluster * torch.outer(a_conf, a_conf)
-
-                    adjacency[
-                        a_local.unsqueeze(1),
-                        a_local.unsqueeze(0),
-                    ] = torch.maximum(
-                        adjacency[a_local.unsqueeze(1), a_local.unsqueeze(0)],
-                        soft_uc,
-                    )
-
-        adjacency.fill_diagonal_(1.0)
-        return adjacency
-
-    def _build_routing_stats(self, unlabeled_total, gate_known, gate_unknown, best_known_sim,
-                             known_conf, best_unknown_sim, unknown_conf):
-        """构建路由可观测性统计。"""
-        known_passed = int(gate_known.sum().item()) if gate_known.numel() > 0 else 0
-        unknown_passed = int(gate_unknown.sum().item()) if gate_unknown.numel() > 0 else 0
-        passed_total = known_passed + unknown_passed
-
-        return {
-            "mode": "hard_fixed",
-            "unlabeled_total": int(unlabeled_total),
-            "passed_total": passed_total,
-            "known_passed": known_passed,
-            "unknown_passed": unknown_passed,
-            "mean_known_sim": float(best_known_sim.mean().item()) if best_known_sim.numel() > 0 else 0.0,
-            "mean_known_conf": float(known_conf.mean().item()) if known_conf.numel() > 0 else 0.0,
-            "mean_unknown_sim": float(best_unknown_sim.mean().item()) if best_unknown_sim.numel() > 0 else 0.0,
-            "mean_unknown_conf": float(unknown_conf.mean().item()) if unknown_conf.numel() > 0 else 0.0,
-            "routed_known_sim": float(best_known_sim[gate_known].mean().item()) if gate_known.any() else 0.0,
-            "routed_known_conf": float(known_conf[gate_known].mean().item()) if gate_known.any() else 0.0,
-            "routed_unknown_sim": float(best_unknown_sim[gate_unknown].mean().item()) if gate_unknown.any() else 0.0,
-            "routed_unknown_conf": float(unknown_conf[gate_unknown].mean().item()) if gate_unknown.any() else 0.0,
-        }
-
-    def route_unlabeled_targets(self, features, targets, data_inds, proto_manager, data, args, epoch=0):
-        """为无标签样本执行 known/unknown 独立门控与竞争路由。"""
-        device = features.device
-        batch_size = targets.size(0)
-        pseudo_labels = torch.full((batch_size,), -1, dtype=torch.long, device=device)
-        pseudo_conf = torch.zeros(batch_size, dtype=torch.float32, device=device)
-        assignment_targets = torch.full((batch_size,), -1, dtype=torch.long, device=device)
-        assignment_confidence = torch.zeros(batch_size, dtype=torch.float32, device=device)
-
-        labeled_mask = targets >= 0
-        unlabeled_mask = ~labeled_mask
-
-        default_stats = {
-            "mode": "hard_fixed",
-            "unlabeled_total": int(unlabeled_mask.sum().item()),
-            "passed_total": 0,
-            "known_passed": 0,
-            "unknown_passed": 0,
-            "mean_known_sim": 0.0,
-            "mean_known_conf": 0.0,
-            "mean_unknown_sim": 0.0,
-            "mean_unknown_conf": 0.0,
-            "routed_known_sim": 0.0,
-            "routed_known_conf": 0.0,
-            "routed_unknown_sim": 0.0,
-            "routed_unknown_conf": 0.0,
-        }
-
-        # 无 unlabeled 样本或无已知类时，直接返回空路由
-        if unlabeled_mask.sum() == 0 or data.n_known_cls <= 0:
-            return pseudo_labels, pseudo_conf, assignment_targets, assignment_confidence, default_stats
-
-        all_prototypes = proto_manager.get_prototypes()  # [num_classes, feat_dim]
-        n_known = data.n_known_cls
-        num_all = all_prototypes.size(0)
-
-        # 已知原型必须已初始化才参与路由
-        if not proto_manager.initialized[:n_known].any():
-            return pseudo_labels, pseudo_conf, assignment_targets, assignment_confidence, default_stats
-
-        # [修复1.5] 路由相似度计算强制 fp32：unknown_conf 门控量级仅 ~0.05，
-        # 在 autocast(fp16) 下接近数值噪声会让门控失真，必须用 fp32 计算。
-        unlabeled_features = features[unlabeled_mask].float()  # [n_ul, feat_dim]
-        sim_matrix = torch.matmul(unlabeled_features, all_prototypes.float().T)  # [n_ul, num_classes]
-
-        # --- 1. known 分支：子空间内独立计算 sim 与 conf ---
-        known_sim = sim_matrix[:, :n_known]
-        best_known_sim, best_known_idx = torch.max(known_sim, dim=1)
-        if n_known >= 2:
-            known_second_sim = torch.topk(known_sim, k=2, dim=1).values[:, 1]
-        else:
-            known_second_sim = torch.zeros_like(best_known_sim)
-        known_conf = best_known_sim - known_second_sim
-
-        # --- 2. unknown 分支：置信度 = 簇内 Gap（最优 - 次优）---
-        n_unknown_protos = num_all - n_known
-        if n_unknown_protos <= 0:
-            return pseudo_labels, pseudo_conf, assignment_targets, assignment_confidence, default_stats
-
-        unknown_sim = sim_matrix[:, n_known:]
-        n_unknown = unknown_sim.size(1)
-
-        # [修复1.1] 已删除反塌缩频率惩罚机制（cluster_freq / penalty /
-        # adjusted_unknown_sim / kicked_from_dominant 等整套逻辑）。
-        # 该机制强制 unknown 簇均匀化，与 Talkmoves 天然不平衡(44:1)的数据本性
-        # 对抗，会把本该属于大簇的样本强行踢入小簇制造系统性错误分配；且每次
-        # refresh 后 KMeans 簇编号重排会造成历史惩罚随机错配，是训练 loss/ACC
-        # 剧烈震荡的主要来源。防塌缩职能改由门控式去污染(修复1.2) + LLM
-        # merge/split 语义级矫正承担。这里回归纯净的"最近原型"路由。
-        best_unknown_sim, best_unknown_local_idx = torch.max(unknown_sim, dim=1)
-        best_unknown_idx = best_unknown_local_idx + n_known
-        # 竞争门控直接使用原始最大相似度（不再有"被大簇踢出"的概念）。
-        max_original_unknown_sim = best_unknown_sim
-
-        # 内部 Gap = 最优 - 次优（均在原始相似度空间，不再有惩罚空间）
-        if n_unknown >= 2:
-            masked_sim = unknown_sim.clone()
-            masked_sim.scatter_(1, best_unknown_local_idx.unsqueeze(1), -float('inf'))
-            second_sim = torch.max(masked_sim, dim=1).values
-            unknown_conf = best_unknown_sim - second_sim
-        else:
-            unknown_conf = torch.zeros_like(best_unknown_sim)
-
-        # --- 3. 独立门控 ---
-        pass_known = (
-            (best_known_sim >= args.known_sim_thresh)
-            & (known_conf >= args.known_conf_thresh)
-        )
-        refine_start = int(getattr(args, "refine_start_epoch", 10))
-        if epoch < refine_start:
-            pass_unknown = (best_unknown_sim >= args.unknown_sim_thresh)
-        else:
-            pass_unknown = (
-                (best_unknown_sim >= args.unknown_sim_thresh)
-                & (unknown_conf >= args.unknown_conf_thresh)
-            )
-
-        # --- 4. 竞争规则（compete_bias，已默认 0 → 公平竞争）---
-        unknown_wins = (max_original_unknown_sim + args.compete_bias) >= best_known_sim
-        gate_known = pass_known & (~pass_unknown | ~unknown_wins)
-        gate_unknown = pass_unknown & (~pass_known | unknown_wins)
-
-        gate_combined = gate_known | gate_unknown
-        routing_stats = self._build_routing_stats(
-            unlabeled_total=unlabeled_features.size(0),
-            gate_known=gate_known,
-            gate_unknown=gate_unknown,
-            best_known_sim=best_known_sim,
-            known_conf=known_conf,
-            best_unknown_sim=best_unknown_sim,
-            unknown_conf=unknown_conf,
-        )
-
-        if gate_combined.any():
-            unlabeled_indices = torch.nonzero(unlabeled_mask, as_tuple=False).squeeze(-1)
-
-            # 已知类路由
-            if gate_known.any():
-                passed_known = unlabeled_indices[gate_known]
-                passed_known_conf = known_conf[gate_known].float().clamp_min(1e-6)
-                pseudo_labels[passed_known] = best_known_idx[gate_known]
-                pseudo_conf[passed_known] = passed_known_conf
-
-            # 未知类路由：存全局原型索引
-            if gate_unknown.any():
-                passed_unknown = unlabeled_indices[gate_unknown]
-                passed_unknown_conf = unknown_conf[gate_unknown].float().clamp_min(1e-6)
-                assignment_targets[passed_unknown] = best_unknown_idx[gate_unknown]
-                assignment_confidence[passed_unknown] = passed_unknown_conf
-
-        return pseudo_labels, pseudo_conf, assignment_targets, assignment_confidence, routing_stats
-
-
+    # ------------------------------------------------------------------ #
+    # 视图构建（SADA 核心，保持原实现不变）
+    # ------------------------------------------------------------------ #
     def build_input_view(self, args, batch, epoch, visualize=False):
         """根据配置生成单个训练视图。"""
         input_ids, attention_mask, token_type_ids, _, special_tokens_mask = batch[:5]
@@ -516,8 +259,8 @@ class SADAModelManager:
         """为同一样本生成两份增强视图。
 
         SADA 模式下：
-          view_one — student model 噪声遮蔽（语义感知掩码）
-          view_two — 原始输入（不做任何增强），作为干净锚点
+          view_one — student model 噪声遮蔽（语义感知掩码），蒸馏中作 student
+          view_two — 原始输入（不做任何增强），作为干净锚点，蒸馏中作 teacher
 
         非 SADA 模式：两个视图均由 build_input_view 生成（行为与原来相同）。
         """
@@ -536,7 +279,7 @@ class SADAModelManager:
         return view_one, view_two
 
     def extract_unlabeled_features(self, data, args):
-        """提取未标注样本的特征、索引与样本对象列表。
+        """提取未标注样本的特征（projection head 输出, feat_dim 维）、索引与样本对象列表。
 
         只在 rank 0 独占块内调用，因此必须用 unwrap_parallel_model 绕过 DDP wrapper，
         避免触发需要所有 rank 参与的 all_reduce collective 操作导致死锁。
@@ -550,7 +293,7 @@ class SADAModelManager:
         known_cls_num = data.n_known_cls
 
         with torch.no_grad():
-            for batch in tqdm(data.train_semi_dataloader, desc="Refreshing unknown structure"):
+            for batch in tqdm(data.train_semi_dataloader, desc="Extracting unlabeled features"):
                 batch = tuple(t.to(self.device) for t in batch)
                 input_ids, input_mask, segment_ids, label_ids, _, batch_indices = batch[:6]
                 unlabeled_mask = label_ids == -1
@@ -578,15 +321,13 @@ class SADAModelManager:
 
     def initialize_unknown_centroids(self, args, unlabeled_features, n_unknown,
                                      proto_manager, data, speakers=None):
-        """初始化未知类聚类中心。
+        """初始化未知类聚类中心（用于原型 KMeans 热身与 SACR 内部分配，保持原实现不变）。
 
         [修复2.4] 说话人分离初始化：当提供 speakers（每个样本的说话人标记列表）
         且 with_speaker 开启时，按师生角色（[t]/[s]）分组分别 KMeans，再合并。
-        动机：Table 2 显示 Speaker 信息独立贡献约 +9.61%，说明师生话语的功能空间
-        基本不重叠；不分组时占多数的一方话语会把质心整体拉偏，少数方原型被淹没。
-        分组初始化让师生各自的功能簇从一开始就分离。
 
         speakers 为 None 或 with_speaker 关闭时，退回普通全局 KMeans（原行为）。
+        proto_manager 参数仅为兼容签名，本函数内部不使用。
         """
         if n_unknown <= 0:
             return None, None
@@ -603,8 +344,6 @@ class SADAModelManager:
         )
 
         def _plain_kmeans():
-            # 关闭 unknown refresh 的 proto-init，统一回退到 kmeans++ + n_init=10，
-            # 避免旧原型偏置通过 n_init=1 被持续放大导致单簇塌缩。
             km = KMeans(n_clusters=n_unknown, n_init=10,
                         random_state=args.seed, algorithm="lloyd")
             with threadpool_limits(limits=1):
@@ -614,7 +353,6 @@ class SADAModelManager:
             return torch.tensor(assignments, dtype=torch.long), centroids
 
         if not use_speaker_split:
-            # 结果留在 CPU；调用方（refresh_unknown_structure）只需广播小体积 centroids
             return _plain_kmeans()
 
         # ── 说话人分离初始化 ────────────────────────────────────────────
@@ -636,10 +374,6 @@ class SADAModelManager:
         cluster_offset = 0
 
         def _run_group(pos_idx, k, offset):
-            """对一个说话人组做 KMeans，把局部簇号偏移到全局后写入 assignments。
-
-            返回该组实际产生的簇数（用于更新全局 offset）。
-            """
             if len(pos_idx) == 0 or k <= 0:
                 return 0
             k_eff = min(k, len(pos_idx))
@@ -670,7 +404,6 @@ class SADAModelManager:
                 assignments[gi] = int(np.argmax(sims))
 
         if cluster_offset == 0:
-            # 极端兜底：无任何师生样本，退回普通 KMeans
             return _plain_kmeans()
 
         centroids = torch.tensor(np.stack(centroid_list, axis=0), dtype=torch.float32)
@@ -679,175 +412,264 @@ class SADAModelManager:
             return _plain_kmeans()
         return torch.tensor(assignments, dtype=torch.long), centroids
 
+    # ------------------------------------------------------------------ #
+    # 参数化原型：初始化、预测、长尾辅助
+    # ------------------------------------------------------------------ #
+    def _set_unknown_prototypes(self, raw_model, n_known, centroids):
+        """把（单位化的）unknown 质心写入参数化原型头的 [n_known:] 行。"""
+        raw_model.prototype_head.set_prototype_rows(n_known, F.normalize(centroids.to(self.device), dim=1))
 
-    def refresh_unknown_structure(self, args, data, proto_manager, epoch):
-        """刷新未知类聚类结构与原型。"""
-        # 以 proto_manager 当前维护的 unknown 区间长度为准：
-        # LLM merge/split 后 proto_manager.num_classes 已被 set_unknown_prototypes 更新，
-        # 这里直接用它减去已知类数，得到当前真实的 unknown 簇数。
-        n_unknown = proto_manager.num_classes - data.n_known_cls
-        if n_unknown <= 0:
+    def _init_prototypes(self, args, data):
+        """初始化参数化原型：known = labeled 投影均值，unknown = 未标注 KMeans 热身。
+
+        引用：ProtoGCD models/model.py 的原型 KMeans 初始化思路——用（预训练得到的）
+        特征给原型一个好的起点，随后阶段三全程靠梯度优化，不再每轮 KMeans 覆盖。
+        所有写入在各 rank 上以一致数值进行（labeled 均值经 gather 一致；unknown 质心
+        由 rank0 计算后广播），保证 DDP 参数同步。
+        """
+        raw = unwrap_parallel_model(self.model)
+        n_known = data.n_known_cls
+        n_unknown = self.num_labels - n_known
+
+        # known 原型：labeled 投影均值
+        if n_known > 0:
+            with torch.no_grad():
+                feats, labels = self.get_global_features_labels(
+                    data.train_labeled_full_dataloader, self.model, args
+                )
+            known_vecs = torch.zeros(n_known, args.feat_dim, device=self.device)
+            for k in range(n_known):
+                m = labels == k
+                if m.any():
+                    known_vecs[k] = F.normalize(feats[m].mean(dim=0), dim=0)
+            raw.prototype_head.set_prototype_rows(0, known_vecs)
+
+        # unknown 原型：未标注投影特征 KMeans（rank0 计算 + 广播）
+        if n_unknown > 0:
+            payload = None
+            if not getattr(args, "distributed", False) or is_main_process():
+                feats, indices, examples = self.extract_unlabeled_features(data, args)
+                if feats is not None:
+                    speakers = None
+                    if examples is not None and len(examples) > 0 and not isinstance(examples[0], str):
+                        speakers = [getattr(ex, "speaker", "") or "" for ex in examples]
+                    _, centroids = self.initialize_unknown_centroids(
+                        args, feats, n_unknown, None, data, speakers=speakers
+                    )
+                    if centroids is not None:
+                        payload = {"centroids": centroids.cpu()}
+            barrier()
+            payload = rank0_broadcast_object(payload)
+            if payload is not None:
+                self._set_unknown_prototypes(raw, n_known, payload["centroids"])
+        barrier()
+
+    def _parametric_predict(self, dataloader, args):
+        """参数化预测：前向得到 proto_logits 后 argmax 作为簇分配。
+
+        引用：SimGCD train.py / ProtoGCD train.py 的 test()——直接用分类头 argmax，
+        无需 KMeans。所有 rank 参与前向（含 gather），返回全量预测与标签。
+        """
+        model = self.model
+        model.eval()
+        all_logits = []
+        all_labels = []
+        with torch.no_grad():
+            for batch in tqdm(dataloader, desc="Parametric prediction"):
+                batch = tuple(t.to(self.device) for t in batch)
+                input_ids, input_mask, segment_ids, label_ids = batch[:4]
+                X = {"input_ids": input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
+                proto_logits = model(X)["proto_logits"]
+                all_logits.append(proto_logits)
+                all_labels.append(label_ids)
+        logits = torch.cat(all_logits, dim=0)
+        labels = torch.cat(all_labels, dim=0)
+        if getattr(args, "distributed", False):
+            logits, labels = gather_features_labels(logits, labels)
+        preds = logits.argmax(dim=1)
+        return preds, labels
+
+    def _gather_counts(self, counts, distributed):
+        """跨卡聚合 [K] 计数向量（按 rank 求和）。"""
+        if distributed:
+            counts = gather_tensor(counts.unsqueeze(0)).sum(dim=0)
+        return counts
+
+    def _refresh_resampling_weights(self, args, data, epoch):
+        """操作A（可选，默认关）：按参数化原型分配频率重建采样权重，过采样少数原型样本。
+
+        与原框架「路由后识别少数类」不同：这里直接用 softmax/argmax 分配统计，
+        单向构建权重后交给 softmax 与损失权重接管，避免「路由→补采→再路由」的循环依赖。
+        """
+        all_labels = data.train_semi_dataset.tensors[3].numpy()
+        labeled_mask_np = all_labels != -1
+        unlabeled_mask_np = all_labels == -1
+        n_labeled = labeled_mask_np.sum()
+
+        weights = np.ones_like(all_labels, dtype=np.float32)
+        if n_labeled > 0:
+            known_labels = all_labels[labeled_mask_np]
+            class_counts = np.bincount(known_labels, minlength=data.n_known_cls) + 1e-6
+            class_weights = n_labeled / (len(class_counts) * class_counts)
+            weights[labeled_mask_np] = class_weights[all_labels[labeled_mask_np]]
+        weights[unlabeled_mask_np] = 1.0
+
+        payload = None
+        if not getattr(args, "distributed", False) or is_main_process():
+            feats, indices, _ = self.extract_unlabeled_features(data, args)
+            if feats is not None:
+                raw = unwrap_parallel_model(self.model)
+                with torch.no_grad():
+                    logits, _ = raw.prototype_head(feats.to(self.device))
+                    assign = logits.argmax(dim=1).cpu()
+                counts = torch.bincount(assign, minlength=self.num_labels).float().clamp_min(1.0)
+                inv = (counts.max() / counts) ** 0.5  # 温和过采样，避免离群样本权重爆炸
+                per_sample = inv[assign]
+                payload = {"indices": indices.cpu(), "weights": per_sample.cpu()}
+        barrier()
+        payload = rank0_broadcast_object(payload)
+        if payload is not None:
+            idx = payload["indices"].numpy()
+            w = payload["weights"].numpy()
+            w = w / (w.mean() + 1e-8)  # 归一，使未标注平均权重约为 1
+            weights[idx] = w
+
+        weights_tensor = torch.FloatTensor(weights)
+        if getattr(args, "distributed", False):
+            sampler = DistributedWeightedSampler(weights_tensor, replacement=True, seed=args.seed)
+        else:
+            sampler = WeightedRandomSampler(weights_tensor.tolist(), num_samples=len(weights), replacement=True)
+        self.train_dataloader = DataLoader(
+            data.train_semi_dataset,
+            batch_size=args.train_batch_size,
+            sampler=sampler,
+            shuffle=False,
+            num_workers=4,
+            pin_memory=True,
+        )
+        barrier()
+
+    # ------------------------------------------------------------------ #
+    # SACR：仅在 refine epoch 用 LLM/几何/随机策略写回 unknown 原型
+    # ------------------------------------------------------------------ #
+    def refresh_unknown_structure(self, args, data, epoch):
+        """SACR：仅在 refine epoch 细化 unknown 原型（不再每轮 KMeans 覆盖）。
+
+        与原框架的区别：
+          - 原型本体由梯度学习（distill + me_max + proto_sep），本函数仅在 refine epoch
+            对 unknown 原型做一次语义重组写回；
+          - refine_mode='none' 时完全不介入（纯梯度，等价 SimGCD/ProtoGCD）；
+          - 簇分配来自参数化 logits 的 argmax，不再做每轮全局 KMeans。
+        """
+        mode = getattr(args, "refine_mode", "none")
+        n_known = data.n_known_cls
+        n_unknown = self.num_labels - n_known
+        if n_unknown <= 0 or mode == "none":
             return
-
-        # epoch=-1 是训练前的初始化 refresh，LLM 决策无意义，get_decisions 内部会跳过。
-
-        # 更新 epoch 到 cluster_refiner，用于文件名区分
-        self.cluster_refiner.epoch = epoch
 
         is_llm_refine_epoch = (
             epoch != -1
             and (epoch + 1) >= args.refine_start_epoch
             and ((epoch + 1 - args.refine_start_epoch) % args.refine_every == 0)
         )
+        if not is_llm_refine_epoch:
+            return
+
+        self.cluster_refiner.epoch = epoch
+        raw = unwrap_parallel_model(self.model)
 
         payload = None
         if not getattr(args, "distributed", False) or is_main_process():
             unlabeled_features, data_indices, examples = self.extract_unlabeled_features(data, args)
             if unlabeled_features is not None and data_indices is not None:
-                # [修复1.2] known 污染剔除：由"固定剔除 15%"改为"门控式"。
-                # KCR=0.5 时 unlabeled 池中约 47% 是 known 类未标注样本，固定 15%
-                # 远不足以清除，导致每个 unknown 原型从出生就被 known 样本污染。
-                # 改为：凡与已知原型余弦相似度 >= known_sim_thresh 的样本一律剔除出
-                # unknown 聚类池；并保底至少保留 2×n_unknown 个样本避免 KMeans 样本不足。
-                if data.n_known_cls > 0 and unlabeled_features.size(0) > 0:
-                    known_protos = proto_manager.get_prototypes()[:data.n_known_cls].detach().to(unlabeled_features.device)
-                    if known_protos.numel() > 0:
-                        feats_norm = F.normalize(unlabeled_features.float(), dim=1)
-                        protos_norm = F.normalize(known_protos.float(), dim=1)
-                        known_sim = torch.matmul(feats_norm, protos_norm.T)
-                        best_known_sim = known_sim.max(dim=1).values
+                with torch.no_grad():
+                    all_protos = F.normalize(
+                        raw.prototype_head.prototype_layer.weight_v.detach(), dim=1
+                    ).cpu()
 
-                        total_ul = unlabeled_features.size(0)
-                        known_th = float(getattr(args, "known_sim_thresh", 0.40))
-                        keep_mask = best_known_sim < known_th
-
-                        # 保底：保留样本数至少为 2×n_unknown，避免 KMeans n_samples < n_clusters。
-                        min_keep = min(total_ul, max(2 * n_unknown, n_unknown))
-                        if int(keep_mask.sum().item()) < min_keep:
-                            # 保留 best_known_sim 最小（最不像 known）的 min_keep 个
-                            keep_idx = torch.topk(best_known_sim, k=min_keep, largest=False).indices
-                            keep_idx = keep_idx.sort().values
-                        else:
-                            keep_idx = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1).sort().values
-
-                        unlabeled_features = unlabeled_features[keep_idx]
-                        data_indices = data_indices[keep_idx]
-                        if examples is not None:
-                            keep_list = keep_idx.tolist()
-                            examples = [examples[i] for i in keep_list]
-
-                # [修复2.4] 提取（去污染后的）speaker 列表，供说话人分离初始化使用。
-                # 去污染已同步过滤 examples，因此 speakers 与 unlabeled_features 顺序一致。
-                speakers_for_init = None
-                if examples is not None and len(examples) > 0 and not isinstance(examples[0], str):
-                    speakers_for_init = [getattr(ex, "speaker", "") or "" for ex in examples]
-
-                assignments, centroids = self.initialize_unknown_centroids(
-                    args, unlabeled_features, n_unknown, proto_manager, data,
-                    speakers=speakers_for_init,
-                )
-                if assignments is not None and centroids is not None:
-                    # [修复2.1] epoch==-1（训练前初始化）或 warmup 期（refine_start 之前）：
-                    # 跳过 cluster_refiner.refine()（含 packet 构建、写磁盘、LLM 调用），
-                    # KMeans 结果直接作为 unknown 原型。warmup 期只需让原型跟上特征空间
-                    # 漂移；LLM 语义重组留到 refine_start 之后再启动，届时特征已稳定且
-                    # 看到的是新鲜结构而非漂移多轮的旧结构。
-                    skip_llm_refine = not is_llm_refine_epoch
-                    if skip_llm_refine:
-                        refined_assignments = assignments
-                        refined_centroids   = centroids
-                        packets    = None
-                        summaries  = None
+                # [修复1.2] known 污染剔除（沿用门控式过滤；known 原型取自参数化原型头）：
+                # 凡与已知原型余弦相似度 >= known_sim_thresh 的样本剔除出 unknown 池，
+                # 并保底至少保留 2×n_unknown 个样本。
+                if n_known > 0 and unlabeled_features.size(0) > 0:
+                    known_protos = all_protos[:n_known]
+                    feats_norm = F.normalize(unlabeled_features.float(), dim=1)
+                    protos_norm = F.normalize(known_protos.float(), dim=1)
+                    best_known_sim = torch.matmul(feats_norm, protos_norm.T).max(dim=1).values
+                    total_ul = unlabeled_features.size(0)
+                    known_th = float(getattr(args, "known_sim_thresh", 0.40))
+                    keep_mask = best_known_sim < known_th
+                    min_keep = min(total_ul, max(2 * n_unknown, n_unknown))
+                    if int(keep_mask.sum().item()) < min_keep:
+                        keep_idx = torch.topk(best_known_sim, k=min_keep, largest=False).indices.sort().values
                     else:
-                        refined_assignments, refined_centroids, packets, summaries = self.cluster_refiner.refine(
-                            unlabeled_features,
-                            examples,
-                            assignments,
-                            centroids,
-                        )
-                    payload = {
-                        # 只广播必要的小体积数据：centroids（n_unknown × H）+ packets/summaries
-                        # unlabeled_features（77k×H）、data_indices、refined_assignments
-                        # 在 broadcast 之后均未被使用，去掉可大幅降低 broadcast_object_list 内存压力
-                        "refined_centroids": refined_centroids.cpu(),
-                        "packets": packets,
-                        "summaries": summaries,
-                    }
+                        keep_idx = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1).sort().values
+                    unlabeled_features = unlabeled_features[keep_idx]
+                    if examples is not None:
+                        examples = [examples[i] for i in keep_idx.tolist()]
+
+                # 当前 unknown 原型作为质心；样本按 unknown 列 argmax 分配（软分配的硬化版）
+                cur_unknown_centroids = all_protos[n_known:]
+                with torch.no_grad():
+                    logits_u, _ = raw.prototype_head(unlabeled_features.to(self.device))
+                assignments = logits_u[:, n_known:].argmax(dim=1).cpu().long()
+
+                refined_assignments, refined_centroids, packets, summaries = self.cluster_refiner.refine(
+                    unlabeled_features,
+                    examples,
+                    assignments,
+                    cur_unknown_centroids,
+                )
+                payload = {"refined_centroids": refined_centroids.cpu(), "packets": packets}
         barrier()
         payload = rank0_broadcast_object(payload)
         if payload is None:
             return
 
         # 可视化在 broadcast 同步之后执行：所有 rank 都参与 DDP forward，rank 0 负责保存图片
-        if is_llm_refine_epoch:
+        if getattr(args, "visualize_refine", 0):
             self.visualize_Tsne(data, args, epoch=epoch)
 
         refined_centroids = payload["refined_centroids"].to(self.device)
-        packets = payload["packets"]
-        summaries = payload["summaries"]
-
-        # 在调用 set_unknown_prototypes 之前记录旧的 unknown 簇数，
-        # 用于判断 LLM 决策是否改变了簇数量（merge/split）。
-        new_n_unknown = refined_centroids.size(0)
-
-        proto_manager.set_unknown_prototypes(
-            refined_centroids,
-            data.n_known_cls,
-            summaries=summaries,
-            source=f"refresh_epoch_{epoch + 1}",
-        )
-        self.latest_cluster_packets = packets
-        # 结构更新完成后同步所有 rank，避免后续批次读到不一致状态。
+        # ClusterRefiner 会把簇数归一回 true unknown 数，理应等于 n_unknown；
+        # 不等时跳过写回，保持参数化原型层尺寸固定（梯度继续优化原型）。
+        if refined_centroids.size(0) == n_unknown:
+            self._set_unknown_prototypes(raw, n_known, refined_centroids)
+        elif not getattr(args, "distributed", False) or is_main_process():
+            print(
+                f"[SACR] refined cluster count {refined_centroids.size(0)} != n_unknown "
+                f"{n_unknown}; skip writeback to keep prototype layer shape fixed."
+            )
+        self.latest_cluster_packets = payload["packets"]
         barrier()
 
-
+    # ------------------------------------------------------------------ #
+    # 评估（参数化 argmax + Hungarian 对齐）
+    # ------------------------------------------------------------------ #
     def evaluation(self, args, data, save_results=True, plot_cm=True, proto_manager=None):
-        """执行聚类评估并按需保存结果。
+        """参数化聚类评估：用 proto_logits.argmax 作簇分配，Hungarian 对齐后算 ACC/NMI/ARI。
 
-        使用 projection head 输出的对比特征（feat_dim 维）进行聚类，与训练损失作用的空间一致。
-        所有 rank 都参与特征提取（DDP gather），只有 rank 0 执行 KMeans/打印/保存。
+        所有 rank 参与前向（含 gather），只有 rank 0 计算指标与保存。
+        proto_manager 参数仅为兼容旧调用签名，参数化框架下不再使用。
         """
-        # 所有 rank 参与（内部含 gather_features_labels）
-        feats_test, labels = self.get_features_labels(data.test_dataloader, self.model, args, use_cls=False)
-
-        # 以下操作只在 rank 0 执行
-        if not getattr(args, "distributed", False) or is_main_process():
-            feats_test_np = feats_test.cpu().numpy()
-
-            n_clusters_eval = proto_manager.num_classes if proto_manager is not None else self.num_labels
-            km_kwargs = {
-                "n_clusters": n_clusters_eval,
-                "random_state": args.seed,
-            }
-
-            proto_init_applied = False
-            if args.use_proto_init_kmeans and proto_manager is not None:
-                proto_centers = proto_manager.get_prototypes().detach().cpu().numpy()
-                if proto_centers.shape == (n_clusters_eval, feats_test_np.shape[1]):
-                    km_kwargs.update({"init": proto_centers, "n_init": 1})
-                    proto_init_applied = True
-                else:
-                    print(
-                        "[Warning] Prototype init skipped in final KMeans: "
-                        f"expected {(n_clusters_eval, feats_test_np.shape[1])}, got {proto_centers.shape}."
-                    )
-
-            if not proto_init_applied:
-                km_kwargs.update({"n_init": 10})
-
-            with threadpool_limits(limits=1):
-                km = KMeans(**km_kwargs).fit(feats_test_np)
-            init_mode = "prototype-init" if proto_init_applied else "kmeans++"
-            print(
-                f"KMeans clustering on projection features "
-                f"(n_clusters={n_clusters_eval}, init={init_mode})"
+        n_known = data.n_known_cls
+        raw = unwrap_parallel_model(self.model)
+        with torch.no_grad():
+            proto_logits_all, _ = raw.prototype_head(
+                self.get_features_labels(data.test_dataloader, self.model, args)[0]
             )
+            unknown_mass = proto_logits_all[:, n_known:].softmax(dim=-1).sum(dim=0)
+        if unknown_mass.max() < 1.0:  # unknown 原型几乎没有任何分配
+            if not getattr(args, "distributed", False) or is_main_process():
+                print("[WARN] Unknown prototypes collapsed, skipping eval this epoch.")
+            barrier()
+            return
+        preds, labels = self._parametric_predict(data.test_dataloader, args)
 
-            y_pred = km.labels_
+        if not getattr(args, "distributed", False) or is_main_process():
+            y_pred = preds.cpu().numpy()
             y_true = labels.cpu().numpy()
             results = clustering_score(y_true, y_pred)
             print("results", results)
-
             self.test_results = results
 
             if plot_cm:
@@ -863,70 +685,71 @@ class SADAModelManager:
             if save_results:
                 self.save_results(args)
 
-    def build_refine_weight_schedule(self, args):
-        """构建阶段三的权重调度配置。
-
-        目标行为：
-        - pseudo loss 从 refine_start_epoch 开始启用（无热身）
-        - 最后一次 LLM refine 跳过不调用
-        """
-        num_epochs = int(args.num_train_epochs)
-        weight_start_epoch = int(args.refine_start_epoch)
-        refine_every = max(1, int(args.refine_every))
-
-        refine_epochs = [
-            e for e in range(num_epochs)
-            if (e + 1) >= args.refine_start_epoch
-            and ((e + 1 - args.refine_start_epoch) % refine_every == 0)
-        ]
-
-        last_refine_epoch = refine_epochs[-1] if refine_epochs else -1
-
-        return {
-            "num_epochs": num_epochs,
-            "weight_start_epoch": weight_start_epoch,
-            "refine_every": refine_every,
-            "last_refine_epoch": last_refine_epoch,
-        }
-
-
-
+    # ------------------------------------------------------------------ #
+    # 阶段三训练主循环（参数化原型 + 软分配）
+    # ------------------------------------------------------------------ #
     def train(self, args, data):
-        """执行阶段三的对比学习与原型更新训练。"""
-        criterion = unwrap_parallel_model(self.model).loss_cl
+        """执行阶段三的参数化原型聚类训练。
 
-        proto_manager = PrototypeManager(
-            num_classes=data.num_labels,
-            feat_dim=args.feat_dim,
-            momentum=args.proto_momentum,
-            device=str(self.device),
-        )
-        proto_criterion = PrototypeContrastiveLoss(temperature=args.temp)
+        损失结构（引用见各项注释）：
+          L = sup_weight * L_cls(labeled)                                  # SimGCD 监督 CE
+            + (1 - sup_weight) * [ L_distill + memax_weight*L_memax        # SimGCD 自蒸馏 + me_max
+                                   + proto_sep_weight*L_proto_sep ]        # ProtoGCD 原型分离
+            + loss_cl_weight * [ (1-sup_weight)*SimCLR(all) + sup_weight*SupCon(labeled) ]  # 现有 SADA 对比表示
+        长尾（操作A/B + 自适应 me_max 目标）由 AdaptiveImbalanceHandler 控制。
+        返回 None（参数化框架下不再需要外部 proto_manager）。
+        """
+        raw = unwrap_parallel_model(self.model)
+        criterion = raw.loss_cl  # 现有 SADA SupConLoss
+        n_known = data.n_known_cls
+        distributed = getattr(args, "distributed", False)
         scaler = torch.cuda.amp.GradScaler()
 
-        schedule = self.build_refine_weight_schedule(args)
-        num_epochs = schedule["num_epochs"]
-        loss_cl_weight = args.loss_cl_weight
+        # 新增超参数：用 getattr 提供默认值，未在 arguments.py 添加时也能直接运行；
+        # 在 arguments.py 添加同名 argparse 项后即可通过命令行/脚本调参（见 INTEGRATION_PATCH.md）。
+        sup_weight       = float(getattr(args, "sup_weight", 0.35))
+        memax_weight     = float(getattr(args, "memax_weight", 2.0))
+        proto_sep_weight = float(getattr(args, "proto_sep_weight", 1.0))
+        student_temp     = float(getattr(args, "student_temp", 0.1))
+        temp_memax       = float(getattr(args, "temp_memax", 0.1))
 
-        # proto_w：前 3 个 epoch 线性热身 0 → target，之后固定在 target
-        proto_warmup_epochs = 3
+        # 自蒸馏损失（引用 SimGCD model.py DistillLoss）
+        distill_loss_fn = DistillLoss(
+            warmup_teacher_temp_epochs=int(getattr(args, "warmup_teacher_temp_epochs", 10)),
+            nepochs=int(args.num_train_epochs),
+            ncrops=2,
+            warmup_teacher_temp=float(getattr(args, "warmup_teacher_temp", 0.07)),
+            teacher_temp=float(getattr(args, "teacher_temp", 0.04)),
+            student_temp=student_temp,
+        )
 
-        weight_start_epoch = schedule["weight_start_epoch"]
-        refine_every = schedule["refine_every"]
-        last_refine_epoch = schedule["last_refine_epoch"]
+        # 长尾自适应处理器（操作A/B + 自适应 me_max 目标）
+        self.imbalance = AdaptiveImbalanceHandler(
+            num_classes=self.num_labels,
+            num_known_classes=n_known,
+            stage1_epochs=int(getattr(args, "stage1_epochs", 8)),
+            stage2_epochs=int(getattr(args, "stage2_epochs", 6)),
+            alpha_reweight=float(getattr(args, "alpha_reweight", 0.4)),
+            min_count_ratio=float(getattr(args, "min_count_ratio", 0.5)),
+            target_smooth=float(getattr(args, "target_smooth", 0.3)),
+        )
 
-        if data.n_known_cls > 0:
-            print("Initializing prototypes from labeled data...")
-            with torch.no_grad():
-                labeled_feats, labeled_labels = self.get_global_features_labels(
-                    data.train_labeled_full_dataloader, self.model, args
-                )
-            proto_manager.init_from_labeled(labeled_feats, labeled_labels, data.known_label_list)
-
-        self.refresh_unknown_structure(args, data, proto_manager, epoch=-1)
+        # 原型初始化（known=labeled 均值，unknown=未标注 KMeans 热身），一次性
+        print("Initializing parametric prototypes (known=labeled means, unknown=KMeans warm-start)...")
+        self._init_prototypes(args, data)
 
         for epoch in trange(int(args.num_train_epochs), desc="Epoch"):
             data.set_epoch(epoch)
+
+            # 操作A（可选，默认关）：stage2 起按原型分配频率周期性重建采样权重
+            if int(getattr(args, "enable_resampling", 0)) and self.imbalance.stage(epoch) >= 2:
+                refresh_now = (epoch == self.imbalance.stage1_epochs) or (
+                    epoch > self.imbalance.stage1_epochs
+                    and (epoch - self.imbalance.stage1_epochs) % max(1, int(args.refine_every)) == 0
+                )
+                if refresh_now:
+                    self._refresh_resampling_weights(args, data, epoch)
+
             sampler = getattr(self.train_dataloader, "sampler", None)
             if sampler is not None and hasattr(sampler, "set_epoch"):
                 sampler.set_epoch(epoch)
@@ -938,159 +761,109 @@ class SADAModelManager:
             if self.student_model:
                 self.student_model.eval()
 
-            tr_loss = 0.0
-            tr_loss_cl = 0.0
-            tr_loss_proto = 0.0
-            tr_loss_pseudo = 0.0
+            target_dist = self.imbalance.target_distribution(epoch).to(self.device)
+
+            tr_loss = tr_cls = tr_distill = tr_memax = tr_sep = tr_repr = 0.0
             nb_tr_steps = 0
-            # proto_w：前 3 epoch 线性热身，之后固定在目标值
-            proto_weight = min(epoch / proto_warmup_epochs, 1.0) * args.proto_loss_weight
-
-            # pseudo_w：refine_start_epoch 开始线性 ramp up，10 epoch 到 1.0
-            if (epoch + 1) < weight_start_epoch:
-                pseudo_weight = 0.0
-            else:
-                pseudo_weight = min((epoch + 1 - weight_start_epoch) / 10.0, 1.0)
-
-            epoch_features = []
-            epoch_labels = []
-            epoch_pseudo_labels = []
-            epoch_pseudo_conf = []
-            epoch_assignment_targets = []
-            epoch_unified_labels = []
-            epoch_unified_conf = []
-            routing_stats_buffer = []
+            running_soft_counts = torch.zeros(self.num_labels, device=self.device)
+            running_hist = torch.zeros(self.num_labels, dtype=torch.long, device=self.device)
 
             for batch in tqdm(self.train_dataloader, desc="Iteration"):
                 batch = tuple(t.to(self.device) for t in batch)
                 targets = batch[3]
-                data_inds = batch[5].detach().cpu().long()
+                labeled_mask = targets >= 0
                 visualize_now = nb_tr_steps == 0 and epoch < 5
                 view_one, view_two = self.build_dual_views(args, batch, epoch, visualize=visualize_now)
 
                 with torch.set_grad_enabled(True):
                     with torch.cuda.amp.autocast():
-                        output_one = self.model(view_one)
-                        output_two = self.model(view_two)
-                        features = output_one["features"]
-                        pseudo_labels, pseudo_conf, assignment_targets, assignment_confidence, routing_stats = self.route_unlabeled_targets(
-                            features,
-                            targets,
-                            data_inds,
-                            proto_manager,
-                            data,
-                            args,
-                            epoch=epoch,
-                        )
-                        adjacency = self.build_adjacency_mask(
-                            targets,
-                            pseudo_labels=pseudo_labels,
-                            pseudo_conf=pseudo_conf,
-                            assignment_targets=assignment_targets,
-                            assignment_confidence=assignment_confidence,
-                        )
-                        f_pos = torch.stack([output_one["features"], output_two["features"]], dim=1)
+                        out_one = self.model(view_one)   # SADA: 遮蔽视图（student）
+                        out_two = self.model(view_two)   # SADA: 干净视图（teacher）
+                        feat_one, feat_two = out_one["features"], out_two["features"]
+                        logits_one, logits_two = out_one["proto_logits"], out_two["proto_logits"]
+                        prototypes = out_two["prototypes"]
 
-                        if epoch < weight_start_epoch:
-                            labeled_mask_cl = (targets >= 0)
-                            unlabeled_mask_cl = ~labeled_mask_cl
-
-                            # ① labeled 子集：SupCon（有类结构的有监督对比）
-                            # unlabeled 不插入 labeled 的 adjacency，避免 SimCLR 与 SupCon 梯度对撕。
-                            if labeled_mask_cl.any():
-                                f_pos_l = f_pos[labeled_mask_cl]
-                                adj_l   = adjacency[labeled_mask_cl][:, labeled_mask_cl]
-                                loss_cl_sup = criterion(f_pos_l, mask=adj_l,
-                                                        temperature=args.temp,
-                                                        base_temperature=args.temp)
-                            else:
-                                loss_cl_sup = features.sum() * 0.0
-
-                            # ② unlabeled（含 unknown）子集：同实例双视图 SimCLR
-                            # mask=None → eye(N) → 正例只是自己的两个视图，不与 labeled 构成交叉正/负例。
-                            # 给 unknown 特征提供最小梯度信号，防止其在 warmup 期随 BERT 漂离。
-                            warmup_ucl_weight = float(getattr(args, "warmup_ucl_weight", 0.0))
-                            if warmup_ucl_weight > 0 and unlabeled_mask_cl.any():
-                                f_pos_u = f_pos[unlabeled_mask_cl]
-                                loss_cl_u = criterion(f_pos_u,
-                                                      temperature=args.temp,
-                                                      base_temperature=args.temp)
-                            else:
-                                loss_cl_u = features.sum() * 0.0
-
-                            loss_cl = loss_cl_sup + warmup_ucl_weight * loss_cl_u
-
+                        # 1. 监督 CE（引用 SimGCD train.py cls_loss）：labeled 两视图
+                        if labeled_mask.any():
+                            sup_logits = torch.cat(
+                                [logits_one[labeled_mask], logits_two[labeled_mask]], dim=0
+                            ) / student_temp
+                            sup_targets = torch.cat([targets[labeled_mask], targets[labeled_mask]], dim=0)
+                            loss_cls = F.cross_entropy(sup_logits, sup_targets)
                         else:
-                            # post-warmup：只有 labeled + 已路由 unlabeled 参与 loss_cl。
-                            # 全量 unlabeled（含未路由的）进入 adjacency 会引入大量噪声正例，
-                            # 因为它们的 assignment_targets 还是 -1，adjacency 连边全靠猜。
-                            labeled_mask_cl   = (targets >= 0)
-                            routed_unknown_mask = (assignment_targets >= 0) & (targets < 0)
-                            cl_mask = labeled_mask_cl | routed_unknown_mask
+                            loss_cls = feat_one.sum() * 0.0
 
-                            if cl_mask.any():
-                                f_pos_cl = f_pos[cl_mask]
-                                adj_cl   = adjacency[cl_mask][:, cl_mask]
-                                loss_cl  = criterion(f_pos_cl, mask=adj_cl,
-                                                     temperature=args.temp,
-                                                     base_temperature=args.temp)
-                            else:
-                                loss_cl = features.sum() * 0.0
+                        # 2. 双向自蒸馏（引用 SimGCD model.py DistillLoss）：所有样本
+                        per_sample_distill = distill_loss_fn(
+                            logits_one, logits_two, epoch, return_per_sample=True
+                        )
+                        # 操作B（可选，默认开）：stage3 起逐样本反频率加权
+                        if int(getattr(args, "enable_reweighting", 1)):
+                            w = self.imbalance.sample_weights(
+                                logits_two.detach(), epoch, temperature=temp_memax
+                            )
+                            loss_distill = (per_sample_distill * w).sum() / w.sum().clamp_min(1e-6)
+                        else:
+                            loss_distill = per_sample_distill.mean()
 
-                        loss_proto = proto_criterion(features, proto_manager.get_prototypes(), targets)
+                        # 3. 边际熵正则（引用 SimGCD me_max / ProtoGCD entropy_reg；
+                        #    自适应目标为本项目长尾改进）：所有样本
+                        
+                        temp_sharp = float(getattr(args, "temp_memax_sharp", 0.02))
+                        # me_max 只作用于 unknown 原型列，避免压平 known 类的天然聚合。
+                        # n_known 在 train() 开头已定义为 data.n_known_cls。
+                        all_logits = torch.cat([logits_one, logits_two], dim=0)
+                        unknown_logits = all_logits[:, n_known:]
+                        if int(getattr(args, "adaptive_memax_target", 1)):
+                            target_dist_unk = self.imbalance.target_distribution(epoch)[n_known:].to(self.device)
+                            target_dist_unk = target_dist_unk / target_dist_unk.sum().clamp_min(1e-8)
+                            loss_memax = entropy_regularization_loss_with_target(
+                                unknown_logits, target_dist_unk, temperature=temp_sharp
+                            )
+                        else:
+                            loss_memax = entropy_regularization_loss(unknown_logits, temperature=temp_sharp)
 
-                        # 统一路由标签（用于后续原型 EMA 更新统计）
-                        unified_labels = pseudo_labels.clone()
-                        unified_conf   = pseudo_conf.clone()
-                        unknown_routed = (pseudo_labels < 0) & (assignment_targets >= 0)
-                        unified_labels[unknown_routed] = assignment_targets[unknown_routed]
-                        unified_conf[unknown_routed]   = assignment_confidence[unknown_routed]
-                        routing_stats_buffer.append(routing_stats)
-
-                        all_protos = proto_manager.get_prototypes()
-
-                        # Known-routed loss（分母=全体原型）
-                        loss_pseudo_known = proto_criterion(
-                            features,
-                            all_protos,
-                            pseudo_labels,
-                            confidences=pseudo_conf,
+                        # 4. 原型分离（引用 ProtoGCD loss.py prototype_separation_loss）
+                        loss_proto_sep = prototype_separation_loss(
+                            prototypes, temperature=temp_memax, base_temperature=temp_memax
                         )
 
-                        # Unknown-routed loss（分母=全体原型）
-                        global_assignment = assignment_targets.clone()
-                        valid_unknown = assignment_targets >= data.n_known_cls
-                        global_assignment[~valid_unknown] = -1
-                        loss_pseudo_unknown = proto_criterion(
-                            features,
-                            all_protos,
-                            global_assignment,
-                            confidences=assignment_confidence,
+                        # 5. 表示对比（现有 SADA：SupCon(labeled) + SimCLR(all)）
+                        f_pos = torch.stack([feat_one, feat_two], dim=1)
+                        loss_infonce = criterion(
+                            f_pos, temperature=args.temp, base_temperature=args.temp
                         )
+                        if labeled_mask.any():
+                            loss_supcon = criterion(
+                                f_pos[labeled_mask], label=targets[labeled_mask],
+                                temperature=args.temp, base_temperature=args.temp,
+                            )
+                        else:
+                            loss_supcon = feat_one.sum() * 0.0
+                        repr_loss = (1 - sup_weight) * loss_infonce + sup_weight * loss_supcon
 
-                        loss_pseudo = (
-                            args.pseudo_weight_known * loss_pseudo_known
-                            + args.pseudo_weight_unknown * loss_pseudo_unknown
+                        cluster_loss = (
+                            loss_distill
+                            + memax_weight * loss_memax
+                            + proto_sep_weight * loss_proto_sep
                         )
-
                         loss = (
-                            loss_cl_weight * loss_cl
-                            + proto_weight * loss_proto
-                            + pseudo_weight * loss_pseudo
+                            sup_weight * loss_cls
+                            + (1 - sup_weight) * cluster_loss
+                            + args.loss_cl_weight * repr_loss
                         )
+
                         tr_loss += loss.item()
-                        tr_loss_cl += loss_cl.item()
-                        tr_loss_proto += loss_proto.item()
-                        tr_loss_pseudo += loss_pseudo.item()
+                        tr_cls += float(loss_cls)
+                        tr_distill += float(loss_distill)
+                        tr_memax += float(loss_memax)
+                        tr_sep += float(loss_proto_sep)
+                        tr_repr += float(repr_loss)
 
                     if not loss.requires_grad:
                         raise RuntimeError(
                             "Stage3 loss has no grad_fn before backward. "
-                            f"epoch={epoch}, step={nb_tr_steps}, "
-                            f"loss_cl.requires_grad={getattr(loss_cl, 'requires_grad', None)}, "
-                            f"loss_proto.requires_grad={getattr(loss_proto, 'requires_grad', None)}, "
-                            f"loss_pseudo.requires_grad={getattr(loss_pseudo, 'requires_grad', None)}, "
-                            f"proto_weight={proto_weight}, pseudo_weight={pseudo_weight}"
+                            f"epoch={epoch}, step={nb_tr_steps}"
                         )
                     scaler.scale(loss).backward()
                     scaler.unscale_(self.optimizer)
@@ -1100,175 +873,60 @@ class SADAModelManager:
                     self.scheduler.step()
                     self.optimizer.zero_grad()
 
-                # ── warmup 期每 batch 用 labeled 样本 EMA 更新 known 原型 ──────────────
-                # 目的：让原型向量跟上 BERT 参数的变化节奏，防止原型与特征空间脱节。
-                # 背景：warmup 期 pass_rate=0%，epoch 末的 update_known_from_pseudo 无样本
-                #       可用，known 原型实际冻结。与此同时 BERT 被 loss_cl/loss_proto 持续
-                #       重塑，导致 unlabeled 与原型的 cos sim 单调下跌（0.82→0.25），
-                #       进而使得 refine_start_epoch 时 KMeans 在极差特征上建立 unknown 原型。
-                # 实现：每 batch backward 后，用当前 batch 里 labeled 样本的最新特征对
-                #       known 原型做 momentum EMA，无需跨 rank 通信（各 rank 本地更新，
-                #       BERT 参数由 DDP allreduce 保证一致，原型的微小 rank 间差异可接受）。
-                if epoch < weight_start_epoch and data.n_known_cls > 0:
-                    with torch.no_grad():
-                        labeled_mask_proto = (targets >= 0) & (targets < data.n_known_cls)
-                        if labeled_mask_proto.any():
-                            lf = F.normalize(features[labeled_mask_proto].detach(), dim=1)
-                            lt = targets[labeled_mask_proto]
-                            for cls_idx in range(data.n_known_cls):
-                                cls_mask = (lt == cls_idx)
-                                if not cls_mask.any():
-                                    continue
-                                batch_mean = F.normalize(lf[cls_mask].mean(dim=0), dim=0)
-                                updated = (
-                                    proto_manager.momentum * proto_manager.prototypes[cls_idx]
-                                    + (1.0 - proto_manager.momentum) * batch_mean
-                                )
-                                proto_manager.prototypes[cls_idx] = F.normalize(updated, dim=0)
-
                 with torch.no_grad():
-                    epoch_features.append(features.detach())
-                    epoch_labels.append(targets.detach())
-                    epoch_pseudo_labels.append(pseudo_labels.detach())
-                    epoch_pseudo_conf.append(pseudo_conf.detach())
-                    epoch_assignment_targets.append(assignment_targets.detach())
-                    epoch_unified_labels.append(unified_labels.detach())
-                    epoch_unified_conf.append(unified_conf.detach())
+                    soft = F.softmax(logits_two.detach() / temp_memax, dim=1)
+                    running_soft_counts += soft.sum(dim=0)
+                    running_hist += torch.bincount(
+                        logits_two.detach().argmax(dim=1), minlength=self.num_labels
+                    )
                 nb_tr_steps += 1
 
-            all_feats = torch.cat(epoch_features, dim=0)
-            all_labels = torch.cat(epoch_labels, dim=0)
-            all_pseudo_labels = torch.cat(epoch_pseudo_labels, dim=0)
-            all_pseudo_conf = torch.cat(epoch_pseudo_conf, dim=0)
-            all_assignments = torch.cat(epoch_assignment_targets, dim=0)
-            all_unified_labels = torch.cat(epoch_unified_labels, dim=0)
-            all_unified_conf = torch.cat(epoch_unified_conf, dim=0)
-            all_feats, all_labels = gather_features_labels(all_feats, all_labels)
-            all_pseudo_labels = gather_tensor(all_pseudo_labels)
-            all_pseudo_conf = gather_tensor(all_pseudo_conf)
-            all_assignments = gather_tensor(all_assignments)
-            all_unified_labels = gather_tensor(all_unified_labels)
-            all_unified_conf = gather_tensor(all_unified_conf)
+            # 跨卡聚合分配统计，更新自适应目标与少数原型集合
+            counts = self._gather_counts(running_soft_counts, distributed)
+            self.imbalance.update_counts(counts)
+            hist = self._gather_counts(running_hist.float(), distributed).long()
 
-            proto_manager.update_known_from_pseudo(all_feats, all_unified_labels, all_unified_conf, data.n_known_cls)
-            proto_manager.update_unknown_from_assignments(
-                all_feats,
-                all_unified_labels,
-                all_unified_conf,
-                data.n_known_cls,
-            )
+            denom = max(nb_tr_steps, 1)
+            if not distributed or is_main_process():
+                stage = self.imbalance.stage(epoch)
+                print(
+                    f"train_loss: {tr_loss/denom:.4f}, "
+                    f"loss_cls: {tr_cls/denom:.4f}, "
+                    f"loss_distill: {tr_distill/denom:.4f}, "
+                    f"loss_memax: {tr_memax/denom:.4f}, "
+                    f"loss_proto_sep: {tr_sep/denom:.4f}, "
+                    f"repr: {tr_repr/denom:.4f}"
+                )
+                reweight_on = stage >= 3 and int(getattr(args, "enable_reweighting", 1))
+                resample_on = stage >= 2 and int(getattr(args, "enable_resampling", 0))
+                adaptive_on = stage >= 3 and int(getattr(args, "adaptive_memax_target", 1))
+                print(
+                    f"imbalance: stage={stage}, "
+                    f"reweight={'on' if reweight_on else 'off'}, "
+                    f"resample={'on' if resample_on else 'off'}, "
+                    f"adaptive_memax={'on' if adaptive_on else 'off(uniform)'}, "
+                    f"sup_w={sup_weight}, memax_w={memax_weight}, "
+                    f"proto_sep_w={proto_sep_weight}"
+                )
+                print(
+                    f"assign_hist  known={hist[:n_known].tolist()} | "
+                    f"unknown={hist[n_known:].tolist()}"
+                )
 
-            stats_count = max(len(routing_stats_buffer), 1)
-            routing_mode = routing_stats_buffer[0]["mode"] if routing_stats_buffer else "hard_fixed"
-            total_ul = sum(s["unlabeled_total"] for s in routing_stats_buffer)
-            total_passed = sum(s["passed_total"] for s in routing_stats_buffer)
-            total_known_passed = sum(s["known_passed"] for s in routing_stats_buffer)
-            total_unknown_passed = sum(s["unknown_passed"] for s in routing_stats_buffer)
-            pass_rate = (total_passed / max(total_ul, 1)) * 100.0
-            known_route_rate = (total_known_passed / max(total_passed, 1)) * 100.0
-            unknown_route_rate = (total_unknown_passed / max(total_passed, 1)) * 100.0
-
-            known_mask = (all_unified_labels >= 0) & (all_unified_labels < data.n_known_cls)
-            unknown_mask = all_unified_labels >= data.n_known_cls
-
-            known_hist = torch.bincount(
-                all_unified_labels[known_mask].long().cpu(),
-                minlength=data.n_known_cls,
-            ) if known_mask.any() else torch.zeros(data.n_known_cls, dtype=torch.long)
-            unknown_bins = max(proto_manager.num_classes - data.n_known_cls, 0)
-            unknown_hist = torch.bincount(
-                (all_unified_labels[unknown_mask] - data.n_known_cls).long().cpu(),
-                minlength=unknown_bins,
-            ) if unknown_mask.any() and unknown_bins > 0 else torch.zeros(unknown_bins, dtype=torch.long)
-
-            avg_known_sim = sum(s["mean_known_sim"] for s in routing_stats_buffer) / stats_count
-            avg_known_conf = sum(s["mean_known_conf"] for s in routing_stats_buffer) / stats_count
-            avg_unknown_sim = sum(s["mean_unknown_sim"] for s in routing_stats_buffer) / stats_count
-            avg_unknown_conf = sum(s["mean_unknown_conf"] for s in routing_stats_buffer) / stats_count
-            routed_known_sim = (
-                sum(s["routed_known_sim"] * s["known_passed"] for s in routing_stats_buffer)
-                / max(total_known_passed, 1)
-            )
-            routed_known_conf = (
-                sum(s["routed_known_conf"] * s["known_passed"] for s in routing_stats_buffer)
-                / max(total_known_passed, 1)
-            )
-            routed_unknown_sim = (
-                sum(s["routed_unknown_sim"] * s["unknown_passed"] for s in routing_stats_buffer)
-                / max(total_unknown_passed, 1)
-            )
-            routed_unknown_conf = (
-                sum(s["routed_unknown_conf"] * s["unknown_passed"] for s in routing_stats_buffer)
-                / max(total_unknown_passed, 1)
-            )
-
-            avg_loss = tr_loss / max(nb_tr_steps, 1)
-            avg_loss_cl = tr_loss_cl / max(nb_tr_steps, 1)
-            avg_loss_proto = tr_loss_proto / max(nb_tr_steps, 1)
-            avg_loss_pseudo = tr_loss_pseudo / max(nb_tr_steps, 1)
-            print(
-                f"train_loss: {avg_loss:.4f}, "
-                f"loss_cl: {avg_loss_cl:.4f}, "
-                f"loss_proto: {avg_loss_proto:.4f}, "
-                f"loss_pseudo: {avg_loss_pseudo:.4f}, "
-                f"loss_cl_w: {loss_cl_weight:.2f}, "
-                f"proto_w: {proto_weight:.3f}, "
-                f"pseudo_w: {pseudo_weight:.3f}"
-            )
-            print(
-                f"pseudo_obs: mode={routing_mode}, "
-                f"known_th(sim/conf)=({args.known_sim_thresh:.3f}/{args.known_conf_thresh:.3f}), "
-                f"unknown_th(sim/conf)=({args.unknown_sim_thresh:.3f}/{args.unknown_conf_thresh:.3f}), "
-                f"compete_bias={args.compete_bias:.3f}, "
-                f"best_known(sim/conf)=({avg_known_sim:.3f}/{avg_known_conf:.3f}), "
-                f"best_unknown(sim/conf)=({avg_unknown_sim:.3f}/{avg_unknown_conf:.3f}), "
-                f"pass_rate={pass_rate:.2f}% ({total_passed}/{total_ul}), "
-                f"known_route={known_route_rate:.2f}%, unknown_route={unknown_route_rate:.2f}%, "
-                f"known_mean(sim/conf)=({routed_known_sim:.3f}/{routed_known_conf:.3f}), "
-                f"unknown_mean(sim/conf)=({routed_unknown_sim:.3f}/{routed_unknown_conf:.3f})"
-            )
-            print(f"pseudo_known_hist: {known_hist.tolist()}")
-            if unknown_bins > 0:
-                print(f"pseudo_unknown_hist: {unknown_hist.tolist()}")
-
-            # 打印 unlabeled 样本与 known / unknown 原型的 sim 分布，用于诊断路由偏差
-            if is_main_process() and unknown_bins > 0:
-                with torch.no_grad():
-                    ul_mask_diag = (all_labels < 0)
-                    if ul_mask_diag.any():
-                        _protos = proto_manager.get_prototypes()
-                        _sim = torch.matmul(all_feats[ul_mask_diag], _protos.T)
-                        _sim_known   = _sim[:, :data.n_known_cls]
-                        _sim_unknown = _sim[:, data.n_known_cls:]
-                        _best_known   = _sim_known.max(dim=1).values
-                        _best_unknown = _sim_unknown.max(dim=1).values
-                        print(
-                            f"sim_diag: best_known={_best_known.mean():.3f}"
-                            f"(p50={_best_known.median():.3f},"
-                            f"p80={torch.quantile(_best_known.float(),0.8):.3f})"
-                            f" | best_unknown={_best_unknown.mean():.3f}"
-                            f"(p50={_best_unknown.median():.3f},"
-                            f"p80={torch.quantile(_best_unknown.float(),0.8):.3f})"
-                        )
-            
-            self.refresh_unknown_structure(args, data, proto_manager, epoch)
+            # SACR（仅 refine_mode != none 且到达 refine epoch；不再每轮 KMeans 覆盖）
+            self.refresh_unknown_structure(args, data, epoch)
 
             # 每个 epoch 结束都做一次 evaluation，方便观察训练曲线
             print(f"\n[Eval @ epoch {epoch + 1}]")
-            self.evaluation(
-                args, data,
-                save_results=False,
-                plot_cm=False,
-                proto_manager=proto_manager,
-            )
-            # 追踪最佳 epoch（以 ACC 为准）
+            self.evaluation(args, data, save_results=False, plot_cm=False)
+            # 追踪最佳 epoch（以 ACC/NMI 均值为准）
             if self.test_results is not None:
                 current_score = self.test_results.get('ACC', 0) * 0.5 + self.test_results.get('NMI', 0) * 0.5
                 best_score = (self.best_eval_results or {}).get('ACC', 0) * 0.5 + (self.best_eval_results or {}).get('NMI', 0) * 0.5
                 if self.best_eval_results is None or current_score > best_score:
                     self.best_eval_results = dict(self.test_results)
 
-        return proto_manager
+        return None
 
     def get_optimizer(self, args):
         """构建阶段三训练的优化器与调度器。"""
@@ -1304,14 +962,10 @@ class SADAModelManager:
         Args:
             use_cls: True 时返回 BERT 最后一层 CLS embedding（768 维），
                      False 时返回 projection head 输出的对比特征（feat_dim 维）。
-                     聚类评估与可视化应使用 CLS embedding，原型更新应使用 projection 特征。
         """
         model.eval()
         backbone = get_model_backbone(model)
         if use_cls:
-            # 兼容不同 backbone 结构：
-            # - BertForMaskedLM: backbone.config.hidden_size
-            # - 包含内层 backbone 的封装: backbone.backbone.config.hidden_size
             if hasattr(backbone, "config") and hasattr(backbone.config, "hidden_size"):
                 feat_dim = backbone.config.hidden_size
             elif hasattr(backbone, "backbone") and hasattr(backbone.backbone, "config"):
@@ -1414,15 +1068,7 @@ class SADAModelManager:
         """生成并保存测试表示的 UMAP 可视化，同时输出两张图：
 
         1. CLS embedding（BERT 最后一层 [CLS]，768 维）——展示 backbone 语义空间的全局结构。
-        2. Projection head 输出（feat_dim 维）——展示 loss_cl / loss_proto 直接作用的判别空间。
-
-        UMAP 参数调整为 n_neighbors=15, min_dist=0.05，更适合展示紧凑的局部聚类结构。
-        散点图同时展示两张图信息：
-          - 颜色：class label（意图类别）
-          - 形状：speaker 角色（T=教师三角形, S=学生圆形, 未知=正方形）
-
-        Args:
-            epoch: 当前 epoch 编号，不为 None 时文件名中包含 epoch 标记。
+        2. Projection head 输出（feat_dim 维）——展示 loss_cl / 原型损失直接作用的判别空间。
         """
         # 所有 rank 参与 DDP forward 推理（gather 需要全员），计算完特征后汇聚到 rank 0
         # 只有 rank 0 执行 UMAP 计算和图片保存（numba 不支持多进程并发编译）
@@ -1481,7 +1127,6 @@ class SADAModelManager:
         speakers   = speakers[:len(labels_arr)]
 
         # 所有 rank 的 DDP forward 已完成，在 UMAP 前同步一次
-        # 防止非 rank 0 提前走到下一个 collective 而 rank 0 还在跑 UMAP
         barrier()
 
         # 只有 rank 0 执行 UMAP 计算和图片保存（numba 不支持多进程并发 JIT 编译）
@@ -1524,15 +1169,7 @@ class SADAModelManager:
 
     @staticmethod
     def plot_embedding(data, label, title, speakers=None):
-        """绘制二维嵌入散点图。
-
-        Args:
-            data: UMAP 降维后的 (N, 2) 坐标数组。
-            label: 每个样本的 class label（整数数组）。
-            title: 图标题。
-            speakers: 每个样本的说话者字符串列表（'t'=教师, 's'=学生, 其他=未知）。
-                      不为 None 时用形状区分角色：教师=三角形, 学生=圆形, 未知=正方形。
-        """
+        """绘制二维嵌入散点图。"""
         x_min, x_max = np.min(data, 0), np.max(data, 0)
         data = (data - x_min) / (x_max - x_min)
         fig = plt.figure(figsize=(12, 10))
@@ -1594,7 +1231,6 @@ class SADAModelManager:
         # 图例：class label（颜色）+ speaker 角色说明（形状）
         plt.legend(loc="best", fontsize=7, markerscale=2)
         if speakers_arr is not None:
-            # 在右下角加一个形状图例说明
             from matplotlib.lines import Line2D
             shape_legend = [
                 Line2D([0], [0], marker="^", color="gray", linestyle="None", markersize=6, label="Teacher (T)"),
@@ -1610,9 +1246,11 @@ class SADAModelManager:
         plt.title(title)
         return fig
 
-    def generate_intent_profiles(self, args, data, proto_manager, top_k=5):
-        """为各意图原型生成代表性话语画像。所有 rank 参与特征提取，rank 0 负责计算和返回结果。"""
-        # 所有 rank 都参与（内部含 gather_features_labels）
+    def generate_intent_profiles(self, args, data, proto_manager=None, top_k=5):
+        """为各意图原型生成代表性话语画像（参数化原型版）。
+
+        proto_manager 参数仅为兼容旧调用签名；原型直接取自 CLBert.prototype_head。
+        """
         feats_test, labels = self.get_features_labels(data.test_dataloader, self.model, args)
 
         if getattr(args, "distributed", False) and not is_main_process():
@@ -1624,7 +1262,10 @@ class SADAModelManager:
                 example = data.test_examples[idx]
                 all_texts.append(example.text_a)
 
-        prototypes = proto_manager.get_prototypes()
+        raw = unwrap_parallel_model(self.model)
+        prototypes = F.normalize(
+            raw.prototype_head.prototype_layer.weight_v.detach(), dim=1
+        ).to(feats_test.device)
         profiles = {}
         for class_idx in range(data.num_labels):
             proto = prototypes[class_idx].unsqueeze(0)
@@ -1640,15 +1281,12 @@ class SADAModelManager:
                     all_texts[i] for i in top_k_indices.cpu().numpy() if i < len(all_texts)
                 ],
                 "is_new_intent": class_idx >= data.n_known_cls,
-                "summary": proto_manager.cluster_summary[class_idx],
             }
             print(f"\n{'=' * 50}")
             print(f"Intent: {label_name} ({'NEW' if class_idx >= data.n_known_cls else 'KNOWN'})")
             print("Representative utterances:")
             for utt in profiles[label_name]["representative_utterances"]:
                 print(f"  - {utt}")
-            if profiles[label_name]["summary"]:
-                print(f"Summary: {profiles[label_name]['summary']}")
 
         output_path = self.output_paths.intent_profiles_json_path()
         with open(output_path, "w", encoding="utf-8") as handle:

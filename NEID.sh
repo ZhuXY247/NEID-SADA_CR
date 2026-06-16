@@ -111,6 +111,7 @@ for d in talkmoves; do
               --unknown_sim_thresh 0.35 \
               --unknown_conf_thresh 0.10 \
               --compete_bias 0.0 \
+              --proto_sep_weight 0.1 \
               --refine_mode ${REFINE_MODE} \
               ${LLM_ARGS} \
               > "${LOG_FILE}" 2>&1
