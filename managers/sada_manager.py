@@ -825,7 +825,7 @@ class SADAModelManager:
 
                         # 4. 原型分离（引用 ProtoGCD loss.py prototype_separation_loss）
                         loss_proto_sep = prototype_separation_loss(
-                            prototypes, temperature=temp_memax, base_temperature=temp_memax
+                            prototypes, n_known=n_known, temperature=temp_memax, base_temperature=temp_memax
                         )
 
                         # 5. 表示对比（现有 SADA：SupCon(labeled) + SimCLR(all)）

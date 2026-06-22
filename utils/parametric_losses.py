@@ -105,22 +105,39 @@ def entropy_regularization_loss_with_target(logits, target_dist, temperature=0.1
     return kl
 
 
-def prototype_separation_loss(prototypes, temperature=0.1, base_temperature=0.1):
-    """原型分离损失（解决 unknown 子空间不分离）。
+def prototype_separation_loss(prototypes, n_known, temperature=0.1, base_temperature=0.1):
+    """原型分离损失（known anchor + unknown active）。
 
-    引用：ProtoGCD `models/loss.py` 的 `prototype_separation_loss`。
-      作用：把所有原型在单位超球面上互相推开（最大化两两原型间的对比损失），
-            等价于鼓励原型均匀散布。
-    对本任务的意义：unknown 原型不再依赖 KMeans 在拥挤锥形里硬切（原框架里
-      5 个原型 conf gap 仅 0.03~0.05），而是被该损失主动撑开，类间可分性由
-      损失结构性保证，不取决于数据是否天然可分。
+    只把 unknown 原型作为主动优化对象：
+      - unknown-unknown：互相推开；
+      - unknown-known：unknown 远离 known，但 known 作为 detach anchor，不被该损失拉动；
+      - known-known：完全不约束。
+
+    这样可以防止 unknown 原型被 known 方向吸收，同时避免分离损失破坏已知类监督
+    已经学到的 known 原型边界。
     """
     num_classes = prototypes.size(0)
-    mask = (1.0 - torch.eye(num_classes, device=prototypes.device))
-    logits = torch.matmul(prototypes, prototypes.T) / temperature
-    mean_prob_neg = torch.log((mask * torch.exp(logits)).sum(1) / mask.sum(1).clamp_min(1.0))
-    mean_prob_neg = mean_prob_neg[~torch.isnan(mean_prob_neg)]
+    n_known = int(max(0, min(int(n_known), num_classes)))
+    n_unknown = num_classes - n_known
+    if n_unknown <= 0:
+        return prototypes.sum() * 0.0
+
+    prototypes = F.normalize(prototypes, dim=1)
+    known_anchor = prototypes[:n_known].detach()
+    unknown = prototypes[n_known:]
+
+    # 列向量中 known 不回传梯度，unknown 保持可学习；行只取 unknown。
+    column_prototypes = torch.cat([known_anchor, unknown], dim=0)
+    logits = torch.matmul(unknown, column_prototypes.T) / temperature
+
+    mask = torch.ones(n_unknown, num_classes, dtype=torch.bool, device=prototypes.device)
+    row_ids = torch.arange(n_unknown, device=prototypes.device)
+    mask[row_ids, n_known + row_ids] = False
+
+    masked_logits = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
+    denom = mask.sum(dim=1).float().clamp_min(1.0)
+    mean_prob_neg = torch.logsumexp(masked_logits, dim=1) - torch.log(denom)
+    mean_prob_neg = mean_prob_neg[torch.isfinite(mean_prob_neg)]
     if mean_prob_neg.numel() == 0:
         return prototypes.sum() * 0.0
-    loss = (temperature / base_temperature) * mean_prob_neg.mean()
-    return loss
+    return (temperature / base_temperature) * mean_prob_neg.mean()

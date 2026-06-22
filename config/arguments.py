@@ -285,7 +285,7 @@ def init_model():
                         help="监督损失权重（SimGCD）；cluster/repr 分支按 (1-sup_weight) 加权")
     parser.add_argument("--memax_weight", type=float, default=2.0,
                         help="边际熵正则权重（SimGCD me_max / ProtoGCD entropy_reg），防类别塌缩")
-    parser.add_argument("--proto_sep_weight", type=float, default=1.0,
+    parser.add_argument("--proto_sep_weight", type=float, default=0.1,
                         help="原型分离损失权重（ProtoGCD prototype_separation_loss），解决子空间不分离")
     parser.add_argument("--student_temp", type=float, default=0.1,
                         help="自蒸馏 student 温度 / 监督 CE logits 缩放温度（SimGCD）")
@@ -296,7 +296,9 @@ def init_model():
     parser.add_argument("--warmup_teacher_temp_epochs", type=int, default=10,
                         help="teacher 温度退火 epoch 数（SimGCD）；num_train_epochs 较短时建议设为其 1/3 左右")
     parser.add_argument("--temp_memax", type=float, default=0.1,
-                        help="me_max 与 proto_sep 的 softmax 温度（SimGCD/ProtoGCD temp_logits）")
+                        help="proto_sep 与重加权统计的 softmax 温度（SimGCD/ProtoGCD temp_logits）")
+    parser.add_argument("--temp_memax_sharp", type=float, default=0.02,
+                        help="me_max 专用 sharper 温度；小于 temp_memax，用于感知 unknown 分配不均衡")
     parser.add_argument("--stage1_epochs", type=int, default=8,
                         help="长尾 stage1：仅建立基础结构，均匀 me_max，不补采不加权")
     parser.add_argument("--stage2_epochs", type=int, default=6,
