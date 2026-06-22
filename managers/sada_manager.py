@@ -419,6 +419,35 @@ class SADAModelManager:
         """把（单位化的）unknown 质心写入参数化原型头的 [n_known:] 行。"""
         raw_model.prototype_head.set_prototype_rows(n_known, F.normalize(centroids.to(self.device), dim=1))
 
+    def _log_unknown_init_composition(self, assignments, examples, n_unknown, data):
+        """打印 unknown KMeans 初始化簇中 hidden-known / true-unknown 的成分。"""
+        if getattr(data, "known_label_list", None) is None or examples is None:
+            return
+        known_labels = set(str(x).lower().strip() for x in data.known_label_list)
+        all_labels = [str(getattr(ex, "label", "")).lower().strip() for ex in examples]
+        assignments = assignments.detach().cpu().long()
+        print("[collapse_diag:init] unknown prototype warm-start composition")
+        for cid in range(int(n_unknown)):
+            mask = assignments == cid
+            total = int(mask.sum().item())
+            if total == 0:
+                print(f"[collapse_diag:init] cluster={cid} total=0")
+                continue
+            labels = [all_labels[i] for i in mask.nonzero(as_tuple=True)[0].tolist()]
+            hidden_known = sum(1 for y in labels if y in known_labels)
+            true_unknown = total - hidden_known
+            top_items = sorted(
+                {y: labels.count(y) for y in set(labels)}.items(),
+                key=lambda x: x[1],
+                reverse=True,
+            )[:3]
+            print(
+                f"[collapse_diag:init] cluster={cid} total={total} "
+                f"hidden_known={hidden_known} true_unknown={true_unknown} "
+                f"hidden_known_rate={hidden_known / max(total, 1):.4f} "
+                f"top_labels={top_items}"
+            )
+
     def _init_prototypes(self, args, data):
         """初始化参数化原型：known = labeled 投影均值，unknown = 未标注 KMeans 热身。
 
@@ -453,10 +482,12 @@ class SADAModelManager:
                     speakers = None
                     if examples is not None and len(examples) > 0 and not isinstance(examples[0], str):
                         speakers = [getattr(ex, "speaker", "") or "" for ex in examples]
-                    _, centroids = self.initialize_unknown_centroids(
+                    assignments, centroids = self.initialize_unknown_centroids(
                         args, feats, n_unknown, None, data, speakers=speakers
                     )
                     if centroids is not None:
+                        if assignments is not None:
+                            self._log_unknown_init_composition(assignments, examples, n_unknown, data)
                         payload = {"centroids": centroids.cpu()}
             barrier()
             payload = rank0_broadcast_object(payload)
@@ -494,6 +525,113 @@ class SADAModelManager:
         if distributed:
             counts = gather_tensor(counts.unsqueeze(0)).sum(dim=0)
         return counts
+
+    def _build_collapse_diag_groups(self, data):
+        """构建半监督样本索引到诊断组的映射。
+
+        group=-1: labeled 样本或未知来源；
+        group=0 : unlabeled pool 中真实标签属于 known_label_list 的 hidden-known 样本；
+        group=1 : unlabeled pool 中真实标签不属于 known_label_list 的 true-unknown 样本。
+        """
+        n_total = len(data.train_semi_dataset)
+        groups = torch.full((n_total,), -1, dtype=torch.long)
+        known_labels = set(str(x).lower().strip() for x in data.known_label_list)
+        offset = len(data.train_labeled_examples)
+        for i, ex in enumerate(data.train_unlabeled_examples):
+            idx = offset + i
+            if idx >= n_total:
+                break
+            label = str(getattr(ex, "label", "")).lower().strip()
+            groups[idx] = 0 if label in known_labels else 1
+        return groups
+
+    def _update_collapse_diag(
+        self,
+        diag,
+        logits,
+        sample_indices,
+        diag_groups,
+        n_known,
+        temperature,
+    ):
+        """用当前 batch 的 clean-view logits 累积 collapse 诊断统计。"""
+        if diag is None or sample_indices is None:
+            return
+        groups = diag_groups[sample_indices.long()]
+        valid = groups >= 0
+        if not valid.any():
+            return
+
+        logits = logits.detach()[valid]
+        groups = groups[valid]
+        preds = logits.argmax(dim=1)
+        to_known = preds < n_known
+        known_max = logits[:, :n_known].max(dim=1).values
+        unknown_max = logits[:, n_known:].max(dim=1).values
+        margin = known_max - unknown_max
+        unknown_mass = F.softmax(logits / temperature, dim=1)[:, n_known:].sum(dim=1)
+
+        for group_id in (0, 1):
+            m = groups == group_id
+            if not m.any():
+                continue
+            count = m.sum().float()
+            diag["counts"][group_id] += count
+            diag["to_known"][group_id] += to_known[m].float().sum()
+            diag["to_unknown"][group_id] += (~to_known[m]).float().sum()
+            diag["margin_sum"][group_id] += margin[m].float().sum()
+            diag["unknown_mass_sum"][group_id] += unknown_mass[m].float().sum()
+            diag["pred_hist"][group_id] += torch.bincount(
+                preds[m], minlength=self.num_labels
+            ).to(diag["pred_hist"].dtype)
+
+    def _print_collapse_diag(self, diag, prototypes, n_known, distributed):
+        """打印 collapse 根因诊断：分配去向、logit margin、prototype cosine。"""
+        if diag is None:
+            return
+
+        counts = self._gather_counts(diag["counts"], distributed)
+        to_known = self._gather_counts(diag["to_known"], distributed)
+        to_unknown = self._gather_counts(diag["to_unknown"], distributed)
+        margin_sum = self._gather_counts(diag["margin_sum"], distributed)
+        unknown_mass_sum = self._gather_counts(diag["unknown_mass_sum"], distributed)
+        pred_hist = self._gather_counts(diag["pred_hist"], distributed)
+
+        if distributed and not is_main_process():
+            return
+
+        group_names = ["hidden_known", "true_unknown"]
+        for gid, name in enumerate(group_names):
+            total = float(counts[gid].item())
+            if total <= 0:
+                print(f"[collapse_diag] {name}: n=0")
+                continue
+            known_rate = float(to_known[gid].item()) / total
+            unknown_rate = float(to_unknown[gid].item()) / total
+            mean_margin = float(margin_sum[gid].item()) / total
+            mean_unknown_mass = float(unknown_mass_sum[gid].item()) / total
+            hist = pred_hist[gid].long()
+            print(
+                f"[collapse_diag] {name}: n={int(total)} "
+                f"to_known={known_rate:.4f} to_unknown={unknown_rate:.4f} "
+                f"margin_k-u={mean_margin:.4f} unknown_mass={mean_unknown_mass:.4f} "
+                f"hist_known={hist[:n_known].tolist()} "
+                f"hist_unknown={hist[n_known:].tolist()}"
+            )
+
+        protos = F.normalize(prototypes.detach().float(), dim=1)
+        if n_known > 0 and protos.size(0) > n_known:
+            ku = torch.matmul(protos[:n_known], protos[n_known:].T).flatten()
+            uu = torch.matmul(protos[n_known:], protos[n_known:].T)
+            uu_mask = ~torch.eye(uu.size(0), dtype=torch.bool, device=uu.device)
+            uu_vals = uu[uu_mask]
+            print(
+                f"[collapse_diag] proto_cos: "
+                f"known_unknown_mean={ku.mean().item():.4f} "
+                f"known_unknown_max={ku.max().item():.4f} "
+                f"unknown_unknown_mean={uu_vals.mean().item():.4f} "
+                f"unknown_unknown_max={uu_vals.max().item():.4f}"
+            )
 
     def _refresh_resampling_weights(self, args, data, epoch):
         """操作A（可选，默认关）：按参数化原型分配频率重建采样权重，过采样少数原型样本。
@@ -737,6 +875,8 @@ class SADAModelManager:
         # 原型初始化（known=labeled 均值，unknown=未标注 KMeans 热身），一次性
         print("Initializing parametric prototypes (known=labeled means, unknown=KMeans warm-start)...")
         self._init_prototypes(args, data)
+        diag_epochs = int(getattr(args, "collapse_diag_epochs", 12))
+        collapse_diag_groups = self._build_collapse_diag_groups(data).to(self.device)
 
         for epoch in trange(int(args.num_train_epochs), desc="Epoch"):
             data.set_epoch(epoch)
@@ -767,6 +907,16 @@ class SADAModelManager:
             nb_tr_steps = 0
             running_soft_counts = torch.zeros(self.num_labels, device=self.device)
             running_hist = torch.zeros(self.num_labels, dtype=torch.long, device=self.device)
+            collapse_diag = None
+            if epoch < diag_epochs and self.num_labels > n_known:
+                collapse_diag = {
+                    "counts": torch.zeros(2, device=self.device),
+                    "to_known": torch.zeros(2, device=self.device),
+                    "to_unknown": torch.zeros(2, device=self.device),
+                    "margin_sum": torch.zeros(2, device=self.device),
+                    "unknown_mass_sum": torch.zeros(2, device=self.device),
+                    "pred_hist": torch.zeros(2, self.num_labels, device=self.device),
+                }
 
             for batch in tqdm(self.train_dataloader, desc="Iteration"):
                 batch = tuple(t.to(self.device) for t in batch)
@@ -879,6 +1029,15 @@ class SADAModelManager:
                     running_hist += torch.bincount(
                         logits_two.detach().argmax(dim=1), minlength=self.num_labels
                     )
+                    sample_indices = batch[5] if len(batch) > 5 else None
+                    self._update_collapse_diag(
+                        collapse_diag,
+                        logits_two,
+                        sample_indices,
+                        collapse_diag_groups,
+                        n_known,
+                        temp_memax,
+                    )
                 nb_tr_steps += 1
 
             # 跨卡聚合分配统计，更新自适应目标与少数原型集合
@@ -912,6 +1071,12 @@ class SADAModelManager:
                     f"assign_hist  known={hist[:n_known].tolist()} | "
                     f"unknown={hist[n_known:].tolist()}"
                 )
+            if collapse_diag is not None:
+                raw = unwrap_parallel_model(self.model)
+                proto_diag = F.normalize(
+                    raw.prototype_head.prototype_layer.weight_v.detach(), dim=1
+                )
+                self._print_collapse_diag(collapse_diag, proto_diag, n_known, distributed)
 
             # SACR（仅 refine_mode != none 且到达 refine epoch；不再每轮 KMeans 覆盖）
             self.refresh_unknown_structure(args, data, epoch)

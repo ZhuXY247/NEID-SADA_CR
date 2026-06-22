@@ -321,4 +321,6 @@ def init_model():
                         help="自适应 me_max 目标（长尾）：1=开 0=用均匀先验（退回 SimGCD 行为）")
     parser.add_argument("--visualize_refine", type=int, default=0,
                         help="refine epoch 是否输出 UMAP 可视化：1=开 0=关")
+    parser.add_argument("--collapse_diag_epochs", type=int, default=12,
+                        help="Stage 3 前 N 个 epoch 输出 hidden-known/true-unknown 吸收诊断；0=关闭")
     return parser
