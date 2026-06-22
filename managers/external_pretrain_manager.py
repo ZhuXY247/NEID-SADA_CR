@@ -47,16 +47,19 @@ class ExternalPretrainModelManager:
         if model is None:
             raise ValueError("外部预训练模型不可用，无法执行评估。")
         model.eval()
+        eval_model = unwrap_parallel_model(model)
+        if eval_model is None:
+            raise ValueError("外部预训练裸模型不可用，无法执行评估。")
 
         total_labels = torch.empty(0, dtype=torch.long).to(self.device)
         total_logits = torch.empty((0, self.num_labels)).to(self.device)
 
-        for batch in tqdm(self.eval_dataloader, desc="External Eval Iteration"):
+        for batch in tqdm(self.eval_dataloader, desc="External Eval Iteration", disable=not is_main_process()):
             batch = tuple(t.to(self.device) for t in batch)
             input_ids, input_mask, segment_ids, label_ids = batch[:4]
             X = {"input_ids": input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
             with torch.set_grad_enabled(False):
-                logits = model(X)["logits"]
+                logits = eval_model(X)["logits"]
                 total_labels = torch.cat((total_labels, label_ids))
                 total_logits = torch.cat((total_logits, logits))
 
