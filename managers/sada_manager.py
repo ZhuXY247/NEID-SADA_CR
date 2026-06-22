@@ -933,11 +933,13 @@ class SADAModelManager:
                         logits_one, logits_two = out_one["proto_logits"], out_two["proto_logits"]
                         prototypes = out_two["prototypes"]
 
-                        # 1. 监督 CE（引用 SimGCD train.py cls_loss）：labeled 两视图
+                        # 1. 监督 CE（引用 SimGCD train.py cls_loss）：labeled 两视图。
+                        # 只在 known 原型内部做 CE，避免 labeled-known 样本把 unknown
+                        # 原型作为负类整体压低，造成 full-softmax 竞争中 unknown 通道关闭。
                         if labeled_mask.any():
                             sup_logits = torch.cat(
                                 [logits_one[labeled_mask], logits_two[labeled_mask]], dim=0
-                            ) / student_temp
+                            )[:, :n_known] / student_temp
                             sup_targets = torch.cat([targets[labeled_mask], targets[labeled_mask]], dim=0)
                             loss_cls = F.cross_entropy(sup_logits, sup_targets)
                         else:
