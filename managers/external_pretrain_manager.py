@@ -1,6 +1,7 @@
 """阶段一：外部数据预训练管理器。"""
 
 import copy
+import math
 
 import torch
 import torch.nn as nn
@@ -34,8 +35,10 @@ class ExternalPretrainModelManager:
         if self.model is None:
             raise ValueError("External pretrain model initialization failed.")
 
-        self.num_train_optimization_steps = int(
-            len(self.train_dataloader.dataset) / args.pretrain_batch_size) * args.num_pretrain_epochs
+        grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
+        self.num_train_optimization_steps = math.ceil(
+            len(self.train_dataloader) / grad_accum_steps
+        ) * args.num_pretrain_epochs
 
         self.optimizer, self.scheduler = self.get_optimizer(args)
 
@@ -74,6 +77,7 @@ class ExternalPretrainModelManager:
         """执行外部数据上的监督预训练。"""
         wait = 0
         best_model = None
+        grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
 
         for epoch in trange(int(args.num_pretrain_epochs), desc="External Pre-train Epoch"):
             if hasattr(self.train_dataloader.sampler, "set_epoch"):
@@ -84,6 +88,7 @@ class ExternalPretrainModelManager:
             model.train()
             tr_loss = 0
             nb_tr_examples, nb_tr_steps = 0, 0
+            self.optimizer.zero_grad()
 
             for step, batch in enumerate(tqdm(self.train_dataloader, desc="External Train Iteration")):
                 batch = tuple(t.to(self.device) for t in batch)
@@ -96,14 +101,17 @@ class ExternalPretrainModelManager:
                         raise ValueError("External pretrain base model is unavailable.")
                     loss_src = base_model.loss_ce(logits, label_ids)
                     lossTOT = loss_src
+                    lossTOT_value = lossTOT.item()
+                    (lossTOT / grad_accum_steps).backward()
+                    should_step = ((step + 1) % grad_accum_steps == 0 or
+                                   (step + 1) == len(self.train_dataloader))
+                    if should_step:
+                        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        self.optimizer.step()
+                        self.scheduler.step()
+                        self.optimizer.zero_grad()
 
-                    lossTOT.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    tr_loss += lossTOT.item()
-
-                    self.optimizer.step()
-                    self.scheduler.step()
-                    self.optimizer.zero_grad()
+                    tr_loss += lossTOT_value
 
                     nb_tr_examples += input_ids.size(0)
                     nb_tr_steps += 1

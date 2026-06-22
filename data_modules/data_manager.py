@@ -104,6 +104,10 @@ class Data:
             self.train_labeled_examples, self.train_unlabeled_examples, args, tokenizer)
         self.train_semi_dataset, self.train_semi_dataloader = self.get_semi_loader(
             self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, args)
+        self.train_semi_pretrain_dataloader = self.get_semi_train_loader(
+            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask,
+            args, batch_size=args.pretrain_batch_size
+        )
         self.train_semi_train_dataloader = self.get_semi_train_loader(
             self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, args
         )
@@ -258,17 +262,18 @@ class Data:
 
         return semi_data, semi_dataloader
 
-    def get_semi_train_loader(self, semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, args):
+    def get_semi_train_loader(self, semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, args, batch_size=None):
         """构建训练阶段使用的半监督数据加载器。"""
         indices = torch.arange(len(semi_input_ids), dtype=torch.long)
         semi_data = TensorDataset(semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, indices)
+        batch_size = batch_size or args.train_batch_size
 
         if is_distributed() and args.distributed:
             sampler = DistributedSampler(semi_data, shuffle=True)
         else:
             sampler = RandomSampler(semi_data)
 
-        return DataLoader(semi_data, sampler=sampler, batch_size=args.train_batch_size)
+        return DataLoader(semi_data, sampler=sampler, batch_size=batch_size)
 
     def get_loader(self, examples, args, mode, max_seq_length, label_list, batch_size, tokenizer):
         """将样本转换为指定模式的数据加载器。"""
@@ -303,6 +308,7 @@ class Data:
         train_loaders = [
             self.train_labeled_dataloader,
             self.train_distillation_dataloader,
+            self.train_semi_pretrain_dataloader,
             self.train_semi_train_dataloader,
             self.external_train_dataloader,
         ]

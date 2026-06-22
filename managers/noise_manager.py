@@ -6,13 +6,14 @@ import os
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 from torch.optim import AdamW
 from transformers import AutoTokenizer, get_scheduler
 
 from models import CLBert, NoiseGenerator
-from utils.parallel import barrier, is_main_process, unwrap_parallel_model, wrap_model
+from utils.parallel import barrier, is_distributed, is_main_process, unwrap_parallel_model, wrap_model
 from utils.build_ml import seed_everything, get_whole_word_attributions
 from utils.output_paths import OutputPaths
 from utils.tools import TeacherWrapper, set_seed
@@ -319,7 +320,7 @@ class NoiseManager:
                 sampler = getattr(train_dataloader, "sampler", None)
                 if sampler is not None and hasattr(sampler, "set_epoch"):
                     sampler.set_epoch(epoch)
-                pbar = tqdm(train_dataloader, desc=f"Epoch {epoch + 1}")
+                pbar = tqdm(train_dataloader, desc=f"Epoch {epoch + 1}", disable=not is_main_process())
 
                 for raw_batch in pbar:
                     if isinstance(raw_batch, dict):
@@ -420,7 +421,10 @@ class NoiseManager:
                     nb_tr_steps += 1
 
                     pbar.set_postfix({'loss': tr_loss / nb_tr_steps})
-                epoch_avg_loss = tr_loss / max(nb_tr_steps, 1)
+                loss_stats = torch.tensor([tr_loss, nb_tr_steps], device=self.device, dtype=torch.float64)
+                if is_distributed():
+                    dist.all_reduce(loss_stats, op=dist.ReduceOp.SUM)
+                epoch_avg_loss = (loss_stats[0] / torch.clamp(loss_stats[1], min=1.0)).item()
                 if is_main_process():
                     print(f"Epoch {epoch + 1} Loss: {epoch_avg_loss:.5f} (Best: {min_loss:.5f}, Temp: {current_temperature:.3f})")
 
@@ -433,8 +437,8 @@ class NoiseManager:
                 else:
                     wait += 1
 
-                # 早停：每张卡独立判断即可。loss 走势在 DDP 各卡间一致，
-                # 即使个别卡提前退出，后续 runner.py 的 barrier() 会同步。
+                # 早停必须用全局聚合后的 loss 统一判断。DDP 中任一 rank
+                # 单独退出训练循环，都会导致其他 rank 在下一次 collective 中等待。
                 stop_now = bool(wait >= wait_patient)
                 if stop_now:
                     if is_main_process():

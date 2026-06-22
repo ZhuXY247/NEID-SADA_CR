@@ -78,6 +78,10 @@ def init_model():
     parser.add_argument("--pretrain_batch_size", default=64, type=int,
                         help="Batch size for pre-training")
 
+    parser.add_argument("--pretrain_grad_accum_steps", default=1, type=int,
+                        help="Gradient accumulation steps for pre-training. "
+                             "Use this to lower per-GPU micro-batch size while preserving the effective batch size.")
+
     parser.add_argument("--distillation_batch_size", default=128, type=int,
                         help="Batch size for distillation")
 

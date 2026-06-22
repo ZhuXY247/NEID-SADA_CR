@@ -3,6 +3,7 @@
 该模块负责串联三阶段训练流程，并处理分布式初始化、缓存加载与最终评估。
 """
 
+import gc
 import os
 
 import torch
@@ -15,6 +16,16 @@ from managers.noise_manager import NoiseManager
 from utils.build_ml import set_args
 from utils.output_paths import OutputPaths
 from utils.parallel import barrier, cleanup_distributed, get_model_backbone, get_wrapped_state_dict, init_distributed_mode, is_main_process, load_wrapped_model, save_wrapped_backbone, save_wrapped_model, unwrap_parallel_model
+
+
+def _release_wrapped_model_from_gpu(model):
+    """把不再参与训练的包装模型移出 GPU，降低后续阶段显存峰值。"""
+    if model is None:
+        return
+    unwrap_parallel_model(model).to("cpu")
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _run_stage1_pretraining(args, data):
@@ -62,11 +73,16 @@ def _run_stage1_pretraining(args, data):
 
     if args.step2_ckpt and os.path.exists(args.step2_ckpt):
         print(f"Loading cached internal pretrain model from: {args.step2_ckpt}")
+        _release_wrapped_model_from_gpu(pretrained_model_from_stage1)
+        manager_ext.model = None
         load_wrapped_model(manager_p.model, args.step2_ckpt)
     else:
         # 用外部预训练的 backbone 权重初始化内部预训练模型。
         pretrained_dict = get_model_backbone(pretrained_model_from_stage1).state_dict()
         get_model_backbone(manager_p.model).load_state_dict(pretrained_dict, strict=True)
+        del pretrained_dict
+        _release_wrapped_model_from_gpu(pretrained_model_from_stage1)
+        manager_ext.model = None
         manager_p.train(args, data)
 
         if args.step2_ckpt:

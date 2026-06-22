@@ -33,6 +33,7 @@ export NUMEXPR_NUM_THREADS=1
 export GOTO_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128}
 
 # 单机 DDP rendezvous
 export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
@@ -76,6 +77,8 @@ for d in talkmoves; do
               --num_pretrain_epochs 100 \
               --num_distillate_epochs 50 \
               --num_train_epochs 34 \
+              --pretrain_batch_size 32 \
+              --pretrain_grad_accum_steps 2 \
               --train_batch_size 96 \
               --view_strategy SADA \
               --lr 1e-5 \

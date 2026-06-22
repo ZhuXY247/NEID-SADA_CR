@@ -1,6 +1,7 @@
 """阶段一：内部多任务预训练管理器。"""
 
 import copy
+import math
 
 import torch
 import torch.nn as nn
@@ -37,7 +38,10 @@ class InternalPretrainModelManager:
         if self.model is None:
             raise ValueError("Internal pretrain model initialization failed.")
         
-        self.num_train_optimization_steps = len(data.train_labeled_dataloader) * args.num_pretrain_epochs
+        grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
+        self.num_train_optimization_steps = math.ceil(
+            len(data.train_labeled_dataloader) / grad_accum_steps
+        ) * args.num_pretrain_epochs
 
         self.optimizer, self.scheduler = self.get_optimizer(args)
         
@@ -77,7 +81,9 @@ class InternalPretrainModelManager:
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
         wait = 0
         best_model = None
-        mlm_iter = iter(data.train_semi_train_dataloader)
+        mlm_dataloader = getattr(data, "train_semi_pretrain_dataloader", data.train_semi_train_dataloader)
+        mlm_iter = iter(mlm_dataloader)
+        grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
         for epoch in trange(int(args.num_pretrain_epochs), desc="Epoch"):
             data.set_epoch(epoch)
             model = self.model
@@ -86,6 +92,7 @@ class InternalPretrainModelManager:
             model.train()
             tr_loss = 0
             nb_tr_examples, nb_tr_steps = 0, 0
+            self.optimizer.zero_grad()
 
             for step, batch in enumerate(tqdm(data.train_labeled_dataloader, desc="Iteration")):
                 # 1. 加载监督分类与 MLM 所需批数据。
@@ -97,7 +104,7 @@ class InternalPretrainModelManager:
                     batch = tuple(t.to(self.device) for t in batch)
                     input_ids, input_mask, segment_ids = batch[:3]
                 except StopIteration:
-                    mlm_iter = iter(data.train_semi_train_dataloader)
+                    mlm_iter = iter(mlm_dataloader)
                     batch = next(mlm_iter)
                     batch = tuple(t.to(self.device) for t in batch)
                     input_ids, input_mask, segment_ids = batch[:3]
@@ -119,14 +126,17 @@ class InternalPretrainModelManager:
                     loss_src = base_model.loss_ce(logits, label_ids)
                     loss_mlm = base_model.mlmForward(X_mlm, mask_lb.to(self.device))
                     lossTOT = loss_src + loss_mlm
-                    lossTOT.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    tr_loss += lossTOT.item()
-                    
-                    self.optimizer.step()
-                    self.scheduler.step()
-                    self.optimizer.zero_grad()
-                    
+                    lossTOT_value = lossTOT.item()
+                    (lossTOT / grad_accum_steps).backward()
+                    should_step = ((step + 1) % grad_accum_steps == 0 or
+                                   (step + 1) == len(data.train_labeled_dataloader))
+                    if should_step:
+                        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        self.optimizer.step()
+                        self.scheduler.step()
+                        self.optimizer.zero_grad()
+
+                    tr_loss += lossTOT_value
                     nb_tr_examples += input_ids.size(0)
                     nb_tr_steps += 1
             
