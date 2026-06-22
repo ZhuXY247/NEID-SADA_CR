@@ -267,6 +267,11 @@ def init_model():
     parser.add_argument("--known_conf_thresh", type=float, default=0.15, help="已知类置信度(Gap)门控")
     parser.add_argument("--unknown_sim_thresh", type=float, default=0.20, help="未知类相似度门控")
     parser.add_argument("--unknown_conf_thresh", type=float, default=0.05, help="未知类置信度(跨空间Gap)门控")
+    parser.add_argument("--init_known_filter_strength", type=float, default=0.65,
+                        help="unknown KMeans 初始化前，按 hidden-known 先验预算移除最像 known 的样本比例。"
+                             "仅影响 unknown 原型初始化池，不删除训练样本；0=关闭。")
+    parser.add_argument("--init_min_keep_ratio", type=float, default=0.35,
+                        help="unknown KMeans 初始化过滤后的最小保留比例，防止过度过滤误伤 tail unknown。")
 
     parser.add_argument("--pseudo_weight_known", type=float, default=1.0, help="已知类伪标签Loss权重")
     parser.add_argument("--pseudo_weight_unknown", type=float, default=0.8, help="未知类伪标签Loss权重")

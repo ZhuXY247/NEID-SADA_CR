@@ -49,8 +49,8 @@ mkdir -p logs save_models/checkpoints outputs
 # =========================
 for d in talkmoves; do
   for l in 0.1; do
-    for k in 0.75; do
-      for i in ORIGINAL; do
+    for k in 0.5; do
+      for i in CONTEXT; do
         for w in 0; do
           for s in 42; do
             NOISE_RATIO=0.35
@@ -113,6 +113,8 @@ for d in talkmoves; do
               --known_conf_thresh 0.15 \
               --unknown_sim_thresh 0.35 \
               --unknown_conf_thresh 0.10 \
+              --init_known_filter_strength 0.65 \
+              --init_min_keep_ratio 0.35 \
               --compete_bias 0.0 \
               --proto_sep_weight 0.1 \
               --temp_memax_sharp 0.02 \

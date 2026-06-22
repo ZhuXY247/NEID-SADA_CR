@@ -1,6 +1,8 @@
 import json
+import math
 import os
 import time
+from collections import Counter
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -448,6 +450,113 @@ class SADAModelManager:
                 f"top_labels={top_items}"
             )
 
+    def _log_unknown_init_pool_composition(self, tag, examples, data):
+        """打印 unknown 初始化候选池在过滤前后的真实组成，仅用于诊断。"""
+        if getattr(data, "known_label_list", None) is None or examples is None:
+            return
+        known_labels = set(str(x).lower().strip() for x in data.known_label_list)
+        labels = [str(getattr(ex, "label", "")).lower().strip() for ex in examples]
+        total = len(labels)
+        if total == 0:
+            print(f"[init_filter] {tag}: total=0")
+            return
+        hidden_known = sum(1 for y in labels if y in known_labels)
+        true_unknown = total - hidden_known
+        top_items = Counter(labels).most_common(5)
+        print(
+            f"[init_filter] {tag}: total={total} hidden_known={hidden_known} "
+            f"true_unknown={true_unknown} hidden_known_rate={hidden_known / max(total, 1):.4f} "
+            f"top_labels={top_items}"
+        )
+
+    def _estimate_hidden_known_budgets(self, args, data):
+        """用 labeled_ratio 反推 unlabeled 池中各 known 类的 hidden-known 预算。"""
+        known_labels = [str(x).lower().strip() for x in data.known_label_list]
+        labeled_counts = Counter(
+            str(getattr(ex, "label", "")).lower().strip()
+            for ex in data.train_labeled_examples
+        )
+        labeled_ratio = max(float(getattr(args, "labeled_ratio", 0.0)), 1e-6)
+        budgets = []
+        for label in known_labels:
+            n_labeled = float(labeled_counts.get(label, 0))
+            est_total = n_labeled / labeled_ratio
+            budgets.append(max(est_total - n_labeled, 0.0))
+        return torch.tensor(budgets, dtype=torch.float32)
+
+    def _filter_known_like_for_unknown_init(self, args, feats, examples, known_vecs, n_unknown, data):
+        """从 unknown KMeans 初始化池中移除最像 known 的样本。
+
+        过滤只用于 unknown 原型出生位置，不删除训练样本。移除预算来自 labeled_ratio
+        反推的 hidden-known 先验，避免使用真实标签参与筛选。
+        """
+        if feats is None or feats.size(0) == 0 or known_vecs is None or known_vecs.size(0) == 0:
+            return feats, examples
+
+        strength = float(getattr(args, "init_known_filter_strength", 0.0))
+        if strength <= 0:
+            return feats, examples
+        strength = min(max(strength, 0.0), 1.0)
+        min_keep_ratio = min(max(float(getattr(args, "init_min_keep_ratio", 0.35)), 0.0), 1.0)
+
+        total = feats.size(0)
+        min_keep = min(total, max(int(math.ceil(total * min_keep_ratio)), 2 * int(n_unknown)))
+        max_drop = max(total - min_keep, 0)
+        if max_drop <= 0:
+            return feats, examples
+
+        self._log_unknown_init_pool_composition("before", examples, data)
+
+        feats_norm = F.normalize(feats.float(), dim=1)
+        known_norm = F.normalize(known_vecs.detach().float().cpu(), dim=1)
+        sims = torch.matmul(feats_norm, known_norm.T)
+        best_known_sim, best_known_cls = sims.max(dim=1)
+        budgets = self._estimate_hidden_known_budgets(args, data)
+
+        drop_mask = torch.zeros(total, dtype=torch.bool)
+        per_known_removed = []
+        known_labels = [str(x) for x in data.known_label_list]
+        for k in range(min(len(known_labels), known_norm.size(0))):
+            candidate_idx = torch.nonzero(best_known_cls == k, as_tuple=False).squeeze(-1)
+            requested = int(math.ceil(float(budgets[k].item()) * strength)) if k < budgets.numel() else 0
+            budget = min(requested, int(candidate_idx.numel()))
+            if budget <= 0:
+                per_known_removed.append((known_labels[k], 0, requested))
+                continue
+            top_local = torch.topk(best_known_sim[candidate_idx], k=budget, largest=True).indices
+            drop_mask[candidate_idx[top_local]] = True
+            per_known_removed.append((known_labels[k], budget, requested))
+
+        drop_idx = torch.nonzero(drop_mask, as_tuple=False).squeeze(-1)
+        if int(drop_idx.numel()) > max_drop:
+            top = torch.topk(best_known_sim[drop_idx], k=max_drop, largest=True).indices
+            drop_mask = torch.zeros(total, dtype=torch.bool)
+            drop_mask[drop_idx[top]] = True
+            drop_idx = torch.nonzero(drop_mask, as_tuple=False).squeeze(-1)
+
+        keep_mask = ~drop_mask
+        if int(drop_idx.numel()) == 0:
+            print(
+                f"[init_filter] skipped: strength={strength:.2f} min_keep_ratio={min_keep_ratio:.2f} "
+                "removed=0"
+            )
+            return feats, examples
+
+        keep_idx = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1).sort().values
+        removed_idx = drop_idx.sort().values
+        filtered_examples = [examples[i] for i in keep_idx.tolist()] if examples is not None else examples
+        removed_examples = [examples[i] for i in removed_idx.tolist()] if examples is not None else None
+        filtered_feats = feats[keep_idx]
+
+        print(
+            f"[init_filter] budget: strength={strength:.2f} min_keep_ratio={min_keep_ratio:.2f} "
+            f"min_keep={min_keep} removed={int(removed_idx.numel())} kept={int(keep_idx.numel())} "
+            f"per_known={per_known_removed}"
+        )
+        self._log_unknown_init_pool_composition("removed", removed_examples, data)
+        self._log_unknown_init_pool_composition("after", filtered_examples, data)
+        return filtered_feats, filtered_examples
+
     def _init_prototypes(self, args, data):
         """初始化参数化原型：known = labeled 投影均值，unknown = 未标注 KMeans 热身。
 
@@ -479,6 +588,10 @@ class SADAModelManager:
             if not getattr(args, "distributed", False) or is_main_process():
                 feats, indices, examples = self.extract_unlabeled_features(data, args)
                 if feats is not None:
+                    if n_known > 0:
+                        feats, examples = self._filter_known_like_for_unknown_init(
+                            args, feats, examples, known_vecs.detach().cpu(), n_unknown, data
+                        )
                     speakers = None
                     if examples is not None and len(examples) > 0 and not isinstance(examples[0], str):
                         speakers = [getattr(ex, "speaker", "") or "" for ex in examples]
