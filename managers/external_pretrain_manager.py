@@ -1,6 +1,5 @@
 """阶段一：外部数据预训练管理器。"""
 
-import copy
 import math
 
 import torch
@@ -10,7 +9,7 @@ from sklearn.metrics import accuracy_score
 from tqdm import tqdm, trange
 from transformers import AdamW, get_linear_schedule_with_warmup
 
-from utils.parallel import is_main_process, unwrap_parallel_model, wrap_model
+from utils.parallel import is_main_process, tqdm_kwargs, unwrap_parallel_model, wrap_model
 from utils.tools import set_seed
 from models import BertForModel
 
@@ -42,7 +41,7 @@ class ExternalPretrainModelManager:
 
         self.optimizer, self.scheduler = self.get_optimizer(args)
 
-        self.best_eval_score = 0
+        self.best_eval_score = float("-inf")
 
     def eval(self, args):
         """在外部验证集上评估当前模型。"""
@@ -57,7 +56,7 @@ class ExternalPretrainModelManager:
         total_labels = torch.empty(0, dtype=torch.long).to(self.device)
         total_logits = torch.empty((0, self.num_labels)).to(self.device)
 
-        for batch in tqdm(self.eval_dataloader, desc="External Eval Iteration", disable=not is_main_process()):
+        for batch in tqdm(self.eval_dataloader, **tqdm_kwargs(desc="External Eval Iteration")):
             batch = tuple(t.to(self.device) for t in batch)
             input_ids, input_mask, segment_ids, label_ids = batch[:4]
             X = {"input_ids": input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
@@ -76,10 +75,10 @@ class ExternalPretrainModelManager:
     def train(self, args):
         """执行外部数据上的监督预训练。"""
         wait = 0
-        best_model = None
+        best_model_state = None
         grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
 
-        for epoch in trange(int(args.num_pretrain_epochs), desc="External Pre-train Epoch"):
+        for epoch in trange(int(args.num_pretrain_epochs), **tqdm_kwargs(desc="External Pre-train Epoch")):
             if hasattr(self.train_dataloader.sampler, "set_epoch"):
                 self.train_dataloader.sampler.set_epoch(epoch)
             model = self.model
@@ -90,7 +89,7 @@ class ExternalPretrainModelManager:
             nb_tr_examples, nb_tr_steps = 0, 0
             self.optimizer.zero_grad()
 
-            for step, batch in enumerate(tqdm(self.train_dataloader, desc="External Train Iteration")):
+            for step, batch in enumerate(tqdm(self.train_dataloader, **tqdm_kwargs(desc="External Train Iteration"))):
                 batch = tuple(t.to(self.device) for t in batch)
                 input_ids, input_mask, segment_ids, label_ids = batch[:4]
                 X = {"input_ids": input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
@@ -125,7 +124,10 @@ class ExternalPretrainModelManager:
                 print('external_pretrain_score', eval_score)
 
             if eval_score > self.best_eval_score:
-                best_model = copy.deepcopy(self.model)
+                best_model_state = {
+                    key: value.detach().cpu().clone()
+                    for key, value in unwrap_parallel_model(self.model).state_dict().items()
+                }
                 wait = 0
                 self.best_eval_score = eval_score
             else:
@@ -133,7 +135,9 @@ class ExternalPretrainModelManager:
                 if wait >= args.wait_patient:
                     break
 
-        self.model = best_model
+        if best_model_state is None:
+            raise RuntimeError("External pre-training completed without a model state.")
+        unwrap_parallel_model(self.model).load_state_dict(best_model_state)
 
     def get_optimizer(self, args):
         """构建外部预训练使用的优化器与调度器。"""

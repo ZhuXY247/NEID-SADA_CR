@@ -239,8 +239,10 @@ class ClusterRefiner:
         known_context = ""
         if known_class_info:
             known_context = (
-                "\n\nFor reference only — the following are KNOWN discourse categories already labeled in the dataset. "
-                "Do NOT assign any cluster to these categories; they are provided solely to help you understand what discourse functions have already been identified, so you can focus on discovering NEW ones.\n"
+                "\n\nFor reference only — the following are KNOWN discourse categories "
+                "already labeled in the dataset. Do NOT assign any cluster to these "
+                "categories; they are provided solely to clarify which discourse functions "
+                "have already been identified, so you can focus on discovering NEW ones.\n"
             )
             for cls in known_class_info:
                 examples_str = "; ".join(cls.get("examples", [])[:3]) if cls.get("examples") else "N/A"
@@ -248,34 +250,42 @@ class ClusterRefiner:
 
         base_prompt = (
             "System Prompt:\n"
-            "You are an expert in classroom discourse analysis, responsible for refining the clustering results of teacher and student utterances from mathematics classrooms.\n"
+            "You are an expert in classroom discourse analysis, responsible for refining "
+            "clusters of teacher and student utterances from mathematics classrooms.\n"
             "\n"
             "Core Rules:\n"
-            "1. Each cluster must correspond to exactly ONE coherent discourse function; clusters that fail to meet this requirement must be corrected via 'merge' or 'split'.\n"
-            "2. For all utterances provided to you, the 'utterance' field refers to the current utterance, and the 'context' field indicates the position of the current utterance in the dialogue context. You must analyze the utterance based on its discourse function in context. The same utterance may have different discourse functions in different contexts.\n"
+            "1. Each cluster must correspond to exactly ONE coherent discourse function; "
+            "otherwise it must be corrected via 'merge' or 'split'.\n"
+            "2. The 'utterance' field is the current utterance, and 'context' locates it in "
+            "the dialogue. Analyze discourse function in context; the same utterance may "
+            "serve different functions in different contexts.\n"
             "3. '[s]' denotes a student utterance and '[t]' denotes a teacher utterance.\n"
             "\n"
             "Input Field Definitions:\n"
             "1. cluster_id: Cluster identifier.\n"
-            "2. representative-utterance: The samples closest to the cluster center with the highest typicality.\n"
-            "3. representative-context: The representative utterance concatenated with its preceding and following utterances.\n"
+            "2. representative-utterance: Samples closest to the center and most typical.\n"
+            "3. representative-context: The representative utterance with its preceding "
+            "and following utterances.\n"
             "\n"
             "Decision Rules:\n"
-            "1. keep: The cluster corresponds to only one clear discourse function and has distinct functional differences from neighboring clusters.\n"
-            "2. merge: Two clusters correspond to identical or highly similar discourse functions.\n"
-            "3. split: The cluster clearly mixes two or more distinct discourse functions.\n"
+            "1. keep: The cluster has one clear function distinct from neighboring clusters.\n"
+            "2. merge: Two clusters have identical or highly similar functions.\n"
+            "3. split: The cluster clearly mixes two or more distinct functions.\n"
             "\n"
             "Decision Basis:\n"
-            "1. If the 'representative utterances' of a cluster obviously contain more than one distinct discourse function, this shall be regarded as strong evidence for 'split'.\n"
-            "2. Compare 'representative utterances' across all other clusters; consistent discourse functions of 'representative utterances' shall be regarded as strong evidence for 'merge'.\n"
+            "1. Multiple distinct functions among representative utterances are strong "
+            "evidence for 'split'.\n"
+            "2. Consistent functions among representative utterances across clusters are "
+            "strong evidence for 'merge'.\n"
             "3. If neither of the above two conditions is satisfied, set the decision to 'keep'.\n"
             "\n"
             "Decision Requirements:\n"
-            "1. Judgments based merely on superficial wording are prohibited; decisions must focus on the underlying discourse function.\n"
-            "2. Different speaker roles can be taken as a reference for discourse function judgment, but 'split' cannot be adopted merely because of different speakers.\n"
+            "1. Do not judge by superficial wording; focus on discourse function.\n"
+            "2. Speaker roles are supporting evidence, but cannot alone justify 'split'.\n"
             f"3. Total number of clusters no less than {num_clusters}.\n"
-            "4. Defaulting to an all-keep decision is prohibited. The all-keep solution is valid when every cluster features unified internal discourse functions and clear functional differentiation from neighboring clusters.\n"
-        )    
+            "4. Do not default to all-keep. It is valid only when every cluster is internally "
+            "coherent and functionally distinct from neighboring clusters.\n"
+        )
         return base_prompt + known_context
 
     def build_user_payload(self, packets):
@@ -290,8 +300,9 @@ class ClusterRefiner:
                 "notes": [
                     "Operate at the cluster level only.",
                     "Use target_cluster_id only for merge; set to null for keep and split.",
-                    "If the decision is 'merge', the 'decision' field of both clusters must be set to 'merge', and the 'target_cluster_id' must be marked with the other's cluster_id.",
-                    "The 'summary' field must explicitly state the strongest supporting evidence for this decision (not vague wording).",
+                    "For a merge, both clusters must use decision='merge' and each must set "
+                    "target_cluster_id to the other cluster.",
+                    "The summary must state the strongest evidence, without vague wording.",
                     "Return a JSON array only. No text outside the JSON."
                 ]
             },
@@ -519,11 +530,14 @@ class ClusterRefiner:
             winner_votes = key_to_votes.get(chosen_key, [])
             # 三票全同 -> strong（锁定）；两票相同一票异 -> weak
             conf_level = "strong" if chosen_count >= 3 else "weak"
+            summary = self._pick_longest_summary(winner_votes)
+            if not summary:
+                summary = "强依据：该决策在三次调用中至少出现两次，按多数票采纳。"
             final_decisions.append({
                 "cluster_id": cid,
                 "decision": chosen_action,
                 "target_cluster_id": chosen_target if chosen_action == "merge" else None,
-                "summary": self._pick_longest_summary(winner_votes) or "强依据：该决策在三次调用中至少出现两次，按多数票采纳。",
+                "summary": summary,
                 "confidence": conf_level,
             })
 
@@ -542,7 +556,10 @@ class ClusterRefiner:
             headers["Authorization"] = f"Bearer {api_key}"
         headers.update(self.parse_extra_headers())
 
-        body = json.dumps(self.build_online_request_body(packets, packet_fingerprint), ensure_ascii=False).encode("utf-8")
+        body = json.dumps(
+            self.build_online_request_body(packets, packet_fingerprint),
+            ensure_ascii=False,
+        ).encode("utf-8")
         request = urllib.request.Request(
             api_url,
             data=body,
@@ -567,9 +584,6 @@ class ClusterRefiner:
         if not decisions:
             return None
         path = self.output_paths.llm_decisions_write_path(epoch=self.epoch)
-        if not path:
-            return None
-        self.output_paths.ensure_parent_dir(path)
         progress = self._get_training_progress()
         with open(path, "w", encoding="utf-8") as handle:
             json.dump({
@@ -598,7 +612,6 @@ class ClusterRefiner:
         if not packets:
             return None, None, packets
         dump_path = self.output_paths.cluster_packets_path(epoch=self.epoch)
-        self.output_paths.ensure_parent_dir(dump_path)
         packet_fingerprint = self.compute_packet_fingerprint(packets)
         progress = self._get_training_progress()
         with open(dump_path, "w", encoding="utf-8") as handle:
@@ -613,14 +626,19 @@ class ClusterRefiner:
 
     def load_decisions(self, expected_packet_fingerprint=None):
         """从本地文件加载离线决策。"""
-        path = self.args.llm_decisions
-        if path is None or not os.path.exists(path):
+        path = self.output_paths.llm_decisions_write_path()
+        if not os.path.exists(path):
             return []
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         if isinstance(payload, dict):
             packet_fingerprint = payload.get("packet_fingerprint")
-            if expected_packet_fingerprint and packet_fingerprint and packet_fingerprint != expected_packet_fingerprint:
+            fingerprint_mismatch = (
+                expected_packet_fingerprint
+                and packet_fingerprint
+                and packet_fingerprint != expected_packet_fingerprint
+            )
+            if fingerprint_mismatch:
                 raise ValueError(
                     "Replay decisions fingerprint does not match the current cluster packets. "
                     "Regenerate decisions for this packet set or disable replay fallback."
@@ -642,14 +660,17 @@ class ClusterRefiner:
         应优先被数量归一调整，不能享受 strong 锁定保护。
         """
         return [
-            {"cluster_id": p["cluster_id"], "decision": "keep",
-             "target_cluster_id": None, "summary": None, "confidence": "fallback"}
-            for p in packets
+            {
+                "cluster_id": packet["cluster_id"],
+                "decision": "keep",
+                "target_cluster_id": None,
+                "summary": None,
+                "confidence": "fallback",
+            }
+            for packet in packets
         ]
 
-    # ────────────────────────────────────────────────────────────────────
     # 消融对照：随机 / 几何决策生成（不经过 LLM）
-    # ────────────────────────────────────────────────────────────────────
     def _random_decisions(self, packets):
         """+Random Refine：对每个簇随机产生 keep/merge/split 决策。
 
@@ -929,10 +950,7 @@ class ClusterRefiner:
         current_assignments, current_centroids, current_lineage = self.fix_empty_clusters(
             features, current_assignments, current_centroids, current_lineage
         )
-        # [修复2.3] 消解小簇：min_size 由 10 降到 3，且尊重 strong 置信度。
-        # 动机：44:1 不平衡下真实少数类簇可能天然很小，原 min_size=10 + 不看置信度
-        # 会误杀真少数类、并吞掉 LLM split 出的小产物。传入 orig_confidence 后，
-        # 仅清理“样本数 < 3 且非 strong”的伪碎簇。
+        # 长尾数据中的真实少数类簇可能天然很小，仅清理非 strong 的伪碎簇。
         current_assignments, current_centroids, current_lineage = self.dissolve_small_clusters(
             features, current_assignments, current_centroids, current_lineage,
             orig_confidence=orig_confidence,
@@ -991,10 +1009,7 @@ class ClusterRefiner:
     def apply_splits(self, features, assignments, centroids, split_requests, lineage):
         """根据拆分请求细化目标簇。
 
-        修复说明：
-        1. 移除 target_clusters 参数，改为对每个请求独立尽力执行，
-           不再因计算错误的 target 而提前 break。
-        2. lineage 追加时分别记录两个子簇各自的来源，而非都继承父簇全部 lineage。
+        每个请求独立执行，并为两个子簇分别维护来源 lineage。
         """
         current_assignments = assignments.clone()
         current_num_clusters = centroids.size(0)
@@ -1057,13 +1072,6 @@ class ClusterRefiner:
     def dissolve_small_clusters(self, features, assignments, centroids, lineage,
                                 min_size=3, orig_confidence=None):
         """消解样本数不足 min_size 的小簇。
-
-        [修复2.3] 相对原实现的两点改动：
-        1. min_size 由 10 降到 3——44:1 不平衡下真实少数类簇可能天然只有几个样本，
-           原阈值 10 会把真少数类与 LLM split 出的小产物一并误杀。降到 3 后只清理
-           几乎为空的伪碎簇。
-        2. 尊重 strong 置信度——LLM 三票一致（keep/split 强证据）产生的簇锁定，
-           即使样本数 < min_size 也不解散（与数量归一的 strong 保护保持一致）。
 
         策略：
         1. 将（非 strong 的）小簇成员按余弦相似度并入最近的其他簇。

@@ -1,6 +1,5 @@
 """阶段一：内部多任务预训练管理器。"""
 
-import copy
 import math
 
 import torch
@@ -10,7 +9,7 @@ from sklearn.metrics import accuracy_score
 from tqdm import tqdm, trange
 from transformers import AdamW, AutoTokenizer, get_linear_schedule_with_warmup
 
-from utils.parallel import is_main_process, unwrap_parallel_model, wrap_model
+from utils.parallel import is_main_process, tqdm_kwargs, unwrap_parallel_model, wrap_model
 from utils.tools import mask_tokens, set_seed
 from models import BertForModel
 
@@ -45,7 +44,7 @@ class InternalPretrainModelManager:
 
         self.optimizer, self.scheduler = self.get_optimizer(args)
         
-        self.best_eval_score = 0
+        self.best_eval_score = float("-inf")
         
     def eval(self, args, data):
         """在验证集上计算分类准确率。"""
@@ -60,7 +59,7 @@ class InternalPretrainModelManager:
         total_labels = torch.empty(0,dtype=torch.long).to(self.device)
         total_logits = torch.empty((0, data.n_known_cls)).to(self.device)
         
-        for batch in tqdm(data.eval_dataloader, desc="Iteration", disable=not is_main_process()):
+        for batch in tqdm(data.eval_dataloader, **tqdm_kwargs(desc="Iteration")):
             batch = tuple(t.to(self.device) for t in batch)
             input_ids, input_mask, segment_ids, label_ids = batch[:4]
             X = {"input_ids":input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
@@ -80,11 +79,11 @@ class InternalPretrainModelManager:
         """执行内部监督分类与 MLM 联合预训练。"""
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
         wait = 0
-        best_model = None
+        best_model_state = None
         mlm_dataloader = getattr(data, "train_semi_pretrain_dataloader", data.train_semi_train_dataloader)
         mlm_iter = iter(mlm_dataloader)
         grad_accum_steps = max(1, int(getattr(args, "pretrain_grad_accum_steps", 1)))
-        for epoch in trange(int(args.num_pretrain_epochs), desc="Epoch"):
+        for epoch in trange(int(args.num_pretrain_epochs), **tqdm_kwargs(desc="Epoch")):
             data.set_epoch(epoch)
             model = self.model
             if model is None:
@@ -94,7 +93,7 @@ class InternalPretrainModelManager:
             nb_tr_examples, nb_tr_steps = 0, 0
             self.optimizer.zero_grad()
 
-            for step, batch in enumerate(tqdm(data.train_labeled_dataloader, desc="Iteration")):
+            for step, batch in enumerate(tqdm(data.train_labeled_dataloader, **tqdm_kwargs(desc="Iteration"))):
                 # 1. 加载监督分类与 MLM 所需批数据。
                 batch = tuple(t.to(self.device) for t in batch)
                 input_ids, input_mask, segment_ids, label_ids = batch[:4]
@@ -114,17 +113,18 @@ class InternalPretrainModelManager:
                 mask_ids, mask_lb = mask_tokens(X_mlm['input_ids'].cpu(), tokenizer)
                 X_mlm["input_ids"] = mask_ids.to(self.device)
 
-                # 3. 计算分类损失与 MLM 损失，并更新参数。
-                # 两路 forward 均通过 base_model（unwrapped）调用，避免触发
-                # DDP 的 forward hook 计数。DDP 只通过参数的 .grad_fn hook 在
-                # backward 时做一次 allreduce，每个参数仅被标记一次 ready。
+                # 3. 在一次 DDP wrapper forward 中计算分类与 MLM 两条分支。
                 with torch.set_grad_enabled(True):
+                    outputs = model(
+                        X,
+                        mlm_inputs=X_mlm,
+                        mlm_labels=mask_lb.to(self.device),
+                    )
                     base_model = unwrap_parallel_model(model)
                     if base_model is None:
                         raise ValueError("Internal pretrain base model is unavailable.")
-                    logits = base_model(X)["logits"]
-                    loss_src = base_model.loss_ce(logits, label_ids)
-                    loss_mlm = base_model.mlmForward(X_mlm, mask_lb.to(self.device))
+                    loss_src = base_model.loss_ce(outputs["logits"], label_ids)
+                    loss_mlm = outputs["mlm_loss"]
                     lossTOT = loss_src + loss_mlm
                     lossTOT_value = lossTOT.item()
                     (lossTOT / grad_accum_steps).backward()
@@ -149,7 +149,10 @@ class InternalPretrainModelManager:
                 print('score', eval_score)
             
             if eval_score > self.best_eval_score:
-                best_model = copy.deepcopy(self.model)
+                best_model_state = {
+                    key: value.detach().cpu().clone()
+                    for key, value in unwrap_parallel_model(self.model).state_dict().items()
+                }
                 wait = 0
                 self.best_eval_score = eval_score
             else:
@@ -157,7 +160,9 @@ class InternalPretrainModelManager:
                 if wait >= args.wait_patient:
                     break
                 
-        self.model = best_model
+        if best_model_state is None:
+            raise RuntimeError("Internal pre-training completed without a model state.")
+        unwrap_parallel_model(self.model).load_state_dict(best_model_state)
         
     def get_optimizer(self, args):
         """构建内部预训练的优化器与调度器。"""
@@ -175,21 +180,3 @@ class InternalPretrainModelManager:
                                                     num_warmup_steps=num_warmup_steps,
                                                     num_training_steps=self.num_train_optimization_steps)
         return optimizer, scheduler
-        
-    def get_features_labels(self, dataloader, model, args):
-        """提取表示向量及其对应标签。"""
-        model.eval()
-        total_features = torch.empty((0,args.feat_dim)).to(self.device)
-        total_labels = torch.empty(0,dtype=torch.long).to(self.device)
-
-        for batch in tqdm(dataloader, desc="Extracting representation"):
-            batch = tuple(t.to(self.device) for t in batch)
-            input_ids, input_mask, segment_ids, label_ids = batch[:4]
-            X = {"input_ids":input_ids, "attention_mask": input_mask, "token_type_ids": segment_ids}
-            with torch.no_grad():
-                feature = model(X, output_hidden_states=True)["hidden_states"]
-
-            total_features = torch.cat((total_features, feature))
-            total_labels = torch.cat((total_labels, label_ids))
-
-        return total_features, total_labels

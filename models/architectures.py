@@ -4,8 +4,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForMaskedLM
 
 from utils.contrastive import SupConLoss
-from models.parametric_head import ParametricPrototypeHead
-# 若 models 为包内相对导入更稳妥，可改为：from .parametric_head import ParametricPrototypeHead
+from models.centroid_head import CentroidHead
 
 """项目核心模型结构定义。"""
 
@@ -75,8 +74,7 @@ class NoiseGenerator(nn.Module):
         前向：用 Gumbel 噪声做随机采样（保持探索性）。
         反向：梯度通过干净的 sigmoid(logits) 传导（避免噪声污染梯度方向）。
 
-        相比原实现，BCE 损失始终使用 sigmoid(logits) 计算，
-        Gumbel 采样只影响前向输出分布，不污染损失目标。
+        BCE 损失始终使用 sigmoid(logits) 计算；Gumbel 采样只影响前向输出。
         """
         probs_clean = torch.sigmoid(logits)
         if self.training:
@@ -107,6 +105,21 @@ class NoiseGenerator(nn.Module):
                 word_probs[batch_idx, word_idx] = token_probs[batch_idx, span_indices].mean()
                 word_valid_mask[batch_idx, word_idx] = 1.0
         return word_probs.unsqueeze(-1), word_valid_mask.unsqueeze(-1)
+
+    @staticmethod
+    def _topk_gate(probs, valid_mask, noise_ratio):
+        """按每个样本的有效位置数选取固定比例的最高概率位置。"""
+        valid_mask = valid_mask.to(dtype=torch.bool)
+        valid_count = valid_mask.sum(dim=1)
+        k_per_sample = torch.ceil(valid_count.float() * float(noise_ratio)).long()
+        k_per_sample = torch.minimum(k_per_sample.clamp_min(0), valid_count)
+        scores = probs.masked_fill(~valid_mask, -float("inf"))
+        sorted_indices = scores.argsort(dim=1, descending=True)
+        selected = torch.zeros_like(probs)
+        for batch_idx, k_value in enumerate(k_per_sample.tolist()):
+            if k_value > 0:
+                selected[batch_idx, sorted_indices[batch_idx, :k_value]] = 1.0
+        return selected * valid_mask.to(probs.dtype)
 
     def forward(self, hidden_states, attention_mask=None, special_tokens_mask=None, temperature=0.1,
                 noise_ratio=0.5, word_spans=None, return_word_probs=False,
@@ -152,29 +165,24 @@ class NoiseGenerator(nn.Module):
         probs = probs * valid_token_mask
         probs_clean = probs_clean * valid_token_mask
 
-        # 推理时的阈值门控：选择噪声比例最高的词作为 mask
-        if not self.training and apply_inference_gate:
-            valid_len = valid_token_mask.sum(dim=1)
-            k_sample = (valid_len.float() * noise_ratio).ceil().long()
-            k_sample = torch.clamp(k_sample, min=1)
-            _, sorted_indices = torch.sort(probs, dim=1, descending=True)
-            # 取前 k_sample 个词为噪声词，生成二值 mask
-            mask = torch.zeros_like(probs)
-            for b in range(probs.size(0)):
-                k = k_sample[b].item()
-                mask[b, sorted_indices[b, :k]] = 1.0
-            mask = mask * valid_token_mask
-            probs = mask
-            probs_clean = mask  # 推理时两路一致
-
         if return_word_probs:
             if word_spans is None:
                 raise ValueError("return_word_probs=True 时必须提供 word_spans。")
             # 返回 (word_probs_for_forward, word_valid_mask, word_probs_for_loss)
             word_probs_fwd, word_valid = self.aggregate_word_probs(probs, word_spans)
             word_probs_loss, _ = self.aggregate_word_probs(probs_clean, word_spans)
+            if not self.training and apply_inference_gate:
+                gated = self._topk_gate(
+                    word_probs_fwd.squeeze(-1),
+                    word_valid.squeeze(-1),
+                    noise_ratio,
+                ).unsqueeze(-1)
+                word_probs_fwd = gated
+                word_probs_loss = gated
             return word_probs_fwd, word_valid, word_probs_loss
 
+        if not self.training and apply_inference_gate:
+            probs = self._topk_gate(probs, valid_token_mask, noise_ratio)
         probs = probs.unsqueeze(-1)
         return probs
 
@@ -205,9 +213,23 @@ class BertForModel(nn.Module):
         self.backbone.to(self.device)
         self.classifier.to(self.device)
 
-    def forward(self, X, output_hidden_states=False, output_attentions=False):
-        """前向过程直接返回未经过 softmax 的 logits。"""
-        outputs = self.backbone(**X, output_hidden_states=True)
+    def forward(
+        self,
+        X,
+        output_hidden_states=False,
+        output_attentions=False,
+        mlm_inputs=None,
+        mlm_labels=None,
+    ):
+        """在一次 DDP forward 中计算分类输出及可选 MLM 损失。"""
+        if (mlm_inputs is None) != (mlm_labels is None):
+            raise ValueError("mlm_inputs and mlm_labels must be provided together.")
+
+        outputs = self.backbone(
+            **X,
+            output_hidden_states=True,
+            output_attentions=output_attentions,
+        )
         # 提取最后一层的 [CLS] 表示作为分类输入。
         CLSEmbedding = outputs.hidden_states[-1][:, 0]
         CLSEmbedding = self.dropout(CLSEmbedding)
@@ -216,13 +238,13 @@ class BertForModel(nn.Module):
         if output_hidden_states:
             output_dir["hidden_states"] = outputs.hidden_states[-1][:, 0]
         if output_attentions:
-            output_dir["attentions"] = outputs.attention
+            output_dir["attentions"] = outputs.attentions
+        if mlm_inputs is not None:
+            output_dir["mlm_loss"] = self.backbone(
+                **mlm_inputs,
+                labels=mlm_labels,
+            ).loss
         return output_dir
-
-    def mlmForward(self, X, Y):
-        """计算掩码语言模型损失。"""
-        outputs = self.backbone(**X, labels=Y)
-        return outputs.loss
 
     def loss_ce(self, logits, Y):
         """计算分类交叉熵损失。"""
@@ -256,6 +278,9 @@ class CLBert(nn.Module):
         self.model_name = model_name
         self.device = device
         self.backbone = AutoModelForMaskedLM.from_pretrained(self.model_name)
+        # CLBert 只使用 base encoder 表示；冻结并跳过不参与 Step 1.5/3 的 MLM 输出头。
+        self.backbone.requires_grad_(False)
+        self.backbone.base_model.requires_grad_(True)
         hidden_size = self.backbone.config.hidden_size
         self.head = nn.Sequential(
             nn.Linear(hidden_size, hidden_size),
@@ -264,32 +289,32 @@ class CLBert(nn.Module):
         )
         self.num_labels = num_labels
         self.classifier = nn.Linear(hidden_size, num_labels).to(self.device)
-        # 参数化原型分类头（取代外部 PrototypeManager）；原型在 projection 空间（feat_dim 维）
-        self.prototype_head = ParametricPrototypeHead(feat_dim, num_labels)
+        # 初始化、分配、更新、训练与测试共同使用这一套 projection-space 中心。
+        self.centroid_head = CentroidHead(feat_dim, num_labels)
         self.backbone.to(self.device)
         self.head.to(device)
 
-    def forward(self, X, output_hidden_states=False, output_attentions=False, output_logits=False):
+    def forward(self, X, output_hidden_states=False, output_attentions=False):
         """前向过程直接返回未经过 softmax 的 logits。"""
 
-        # BERT 内部的 position_ids 是 register_buffer，两次 forward 共用同一对象。
-        # 若两次 forward 在同一 autograd graph 内（如双视图训练），第二次 forward
-        # 内部对 position_ids buffer 的 inplace 操作会破坏第一次 forward 保存的引用，
-        # 触发 "EmbeddingBackward0: modified by an inplace operation" 错误。
-        # 修复：显式构造独立的 position_ids tensor 传入，绕过 BERT 对内部 buffer 的共享引用。
+        # 显式构造 position_ids，避免多视图训练共享 backbone 内部 buffer 引用。
         seq_len = X["input_ids"].shape[1]
         position_ids = torch.arange(seq_len, dtype=torch.long, device=X["input_ids"].device).unsqueeze(0)
         X = dict(X, position_ids=position_ids)
 
-        outputs = self.backbone(**X, output_hidden_states=True, output_attentions=True)
+        outputs = self.backbone.base_model(
+            **X,
+            output_hidden_states=True,
+            output_attentions=output_attentions,
+        )
         cls_embed = outputs.hidden_states[-1][:,0]
         features = F.normalize(self.head(cls_embed), dim=1)
 
         output_dir = {"features": features, "logits": self.classifier(cls_embed)}
 
-        proto_logits, prototypes = self.prototype_head(features)   # 余弦 logits + 归一化原型
-        output_dir["proto_logits"] = proto_logits
-        output_dir["prototypes"] = prototypes
+        centroid_logits, centroids = self.centroid_head(features)
+        output_dir["centroid_logits"] = centroid_logits
+        output_dir["centroids"] = centroids
 
         if output_hidden_states:
             output_dir["hidden_states"] = cls_embed

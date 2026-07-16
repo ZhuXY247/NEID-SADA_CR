@@ -2,6 +2,7 @@
 项目主入口
 """
 import os
+import warnings
 
 # 限制 BLAS/OMP 线程数，防止 OpenBLAS 预编译线程上限溢出导致 SIGSEGV。
 # 必须在任何 numpy/sklearn/torch 导入之前强制覆盖（不用 setdefault，
@@ -17,8 +18,12 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 os.environ["GOTO_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+warnings.filterwarnings(
+    "ignore",
+    message="Converting mask without torch.bool dtype to bool.*",
+    category=UserWarning,
+)
 
-# generate_intent_profiles() / evaluate_cluster_stability()
 from managers.sada_manager import SADAModelManager
 from pipeline.runner import run_pipeline
 

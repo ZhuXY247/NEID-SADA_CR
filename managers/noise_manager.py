@@ -13,7 +13,7 @@ from torch.optim import AdamW
 from transformers import AutoTokenizer, get_scheduler
 
 from models import CLBert, NoiseGenerator
-from utils.parallel import barrier, is_distributed, is_main_process, unwrap_parallel_model, wrap_model
+from utils.parallel import barrier, is_distributed, is_main_process, tqdm_kwargs, unwrap_parallel_model, wrap_model
 from utils.build_ml import seed_everything, get_whole_word_attributions
 from utils.output_paths import OutputPaths
 from utils.tools import TeacherWrapper, set_seed
@@ -51,15 +51,16 @@ class NoiseManager:
         self.teacher_model = self.teacher_model.to(self.device)
         self.teacher_model = wrap_model(self.teacher_model, self.device, distributed=getattr(args, "distributed", False))
         self.student_model = wrap_model(self.student_model, self.device, distributed=getattr(args, "distributed", False))
+        self.train_dataloader = data.train_distillation_dataloader
 
         # NoiseGenerator 从零初始化，需要比 BERT 微调大得多的学习率（lr_distill，默认 1e-3）。
-        # args.lr 是为 Stage3 BERT 微调设计的（1e-5），对小网络会导致收敛极慢。
+        # Stage 2 的随机初始化小网络需要比 Stage 3 encoder 更大的学习率。
         distill_lr = getattr(args, 'lr_distill', 1e-3)
         self.optimizer = AdamW([
             {'params': self.student_model.parameters(), 'lr': distill_lr}
         ], lr=distill_lr)
         
-        num_training_steps = len(data.train_distillation_dataloader) * args.num_distillate_epochs
+        num_training_steps = len(self.train_dataloader) * args.num_distillate_epochs
         self.scheduler = get_scheduler(
             "linear",
             optimizer=self.optimizer,
@@ -70,28 +71,32 @@ class NoiseManager:
         self.output_paths = OutputPaths(args)
         self.viz_count = 0
 
-    def cache_teacher_masks(self, data, args, noise_ratio, with_abs, with_pos, is_continuous):
+    def cache_teacher_masks(self, data, noise_ratio, with_abs, with_pos, is_continuous):
         """
         预先缓存教师模型生成的掩码，避免蒸馏阶段重复计算。
 
         只对已知类的有标注样本生成掩码：教师分类头仅覆盖已知类，
         对未知类样本的归因信号无意义，不应纳入蒸馏训练。
         """
-        cache_path = self.output_paths.mask_cache_path(noise_ratio, with_pos)
+        cache_path = self.output_paths.mask_cache_path(
+            noise_ratio,
+            with_abs,
+            with_pos,
+            is_continuous,
+        )
 
         if os.path.exists(cache_path):
             # 避免在 DDP 下广播超大 Python 对象导致 NCCL BROADCAST 超时：
             # 统一走“各 rank 本地加载缓存文件”。
             barrier()
             return torch.load(cache_path, map_location="cpu")
-        self.output_paths.results_dir()
         cached_masks = {}
         # 只遍历有标注的已知类样本（train_labeled_full_dataloader），
         # 而非含未标注样本的 train_distillation_full_dataloader。
         dataloader = data.train_labeled_full_dataloader
         self.teacher_model.eval()
         if is_main_process():
-            for batch in tqdm(dataloader, desc="Caching Masks"):
+            for batch in tqdm(dataloader, **tqdm_kwargs(desc="Caching Masks")):
                 batch_data = {
                     'input_ids': batch[0],
                     'attention_mask': batch[1],
@@ -239,7 +244,7 @@ class NoiseManager:
 
     def visualize_teacher_attribution(self, triplet_explainer, sequence_explainer):
         """保存教师解释器生成的 HTML 可视化结果。"""
-        if not self.args.save_model_path or self.viz_count >= 10:
+        if self.viz_count >= 10:
             return
 
         save_path = self.output_paths.attribution_viz_file(self.viz_count)
@@ -278,18 +283,15 @@ class NoiseManager:
         random_states = getattr(args, 'random_states', [args.seed])
 
         cached_masks = self.cache_teacher_masks(
-            data, args, args.noise_ratio, args.with_abs, args.with_pos, args.is_continuous
+            data,
+            args.noise_ratio,
+            args.with_abs,
+            args.with_pos,
+            args.is_continuous,
         )
         if cached_masks is None:
             raise ValueError("Cached teacher masks are not available.")
         cached_masks = dict(cached_masks)
-
-        tokenizer = AutoTokenizer.from_pretrained(
-            args.tokenizer,
-            padding=True,
-            truncation=True,
-            model_max_length=args.internal_max_seq_length
-        )
 
         for random_state in random_states:
             seed_everything(random_state)
@@ -316,11 +318,11 @@ class NoiseManager:
                 nb_tr_steps = 0
 
                 # 只在已知类有标注样本上训练，与 cache_teacher_masks 保持一致。
-                train_dataloader = data.train_labeled_dataloader
+                train_dataloader = self.train_dataloader
                 sampler = getattr(train_dataloader, "sampler", None)
                 if sampler is not None and hasattr(sampler, "set_epoch"):
                     sampler.set_epoch(epoch)
-                pbar = tqdm(train_dataloader, desc=f"Epoch {epoch + 1}", disable=not is_main_process())
+                pbar = tqdm(train_dataloader, **tqdm_kwargs(desc=f"Epoch {epoch + 1}"))
 
                 for raw_batch in pbar:
                     if isinstance(raw_batch, dict):
@@ -334,7 +336,6 @@ class NoiseManager:
                             'special_tokens_mask': raw_batch[4],
                             'indices': raw_batch[5]
                         }
-                    batch['text'] = tokenizer.batch_decode(batch['input_ids'], skip_special_tokens=True)
                     input_ids = batch['input_ids'].to(self.device)
                     attention_mask = batch["attention_mask"].to(self.device)
                     special_tokens_mask = batch["special_tokens_mask"].to(self.device)
@@ -366,7 +367,7 @@ class NoiseManager:
                         # hidden_states[-1]: shape (batch, seq_len, hidden_size)
                         teacher_hidden = teacher_outputs.hidden_states[-1].detach()
 
-                    student_word_probs, student_word_valid_mask, student_word_probs_loss = self.student_model(
+                    _, student_word_valid_mask, student_word_probs_loss = self.student_model(
                         teacher_hidden,
                         attention_mask=attention_mask,
                         special_tokens_mask=special_tokens_mask,
@@ -406,13 +407,13 @@ class NoiseManager:
                     sample_weight = pos_weight.expand_as(student_word_probs_loss) * teacher_word_labels + (1.0 - teacher_word_labels)
                     sample_weight = torch.nan_to_num(sample_weight, nan=1.0, posinf=1.0, neginf=1.0)
 
-                    loss_distill = (F.binary_cross_entropy(
+                    noise_distill_loss = (F.binary_cross_entropy(
                         student_word_probs_loss,
                         teacher_word_labels,
                         weight=sample_weight,
                         reduction='none'
                     ) * valid_mask).sum() / valid_mask.sum()
-                    loss = loss_distill
+                    loss = noise_distill_loss
                     loss.backward()
                     self.optimizer.step()
                     self.scheduler.step()

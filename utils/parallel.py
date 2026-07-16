@@ -1,6 +1,7 @@
 import builtins
 import math
 import os
+import sys
 
 import torch
 import torch.distributed as dist
@@ -33,6 +34,23 @@ def is_main_process():
     return get_rank() == 0
 
 
+def should_disable_tqdm():
+    """在非主进程或文件日志环境中关闭 tqdm 动态进度条。"""
+    env_value = os.environ.get("DISABLE_TQDM", "").strip().lower()
+    if env_value in {"1", "true", "yes", "on"}:
+        return True
+    if env_value in {"0", "false", "no", "off"}:
+        return not is_main_process()
+    return (not is_main_process()) or (not sys.stderr.isatty())
+
+
+def tqdm_kwargs(**kwargs):
+    """为 tqdm/trange 统一注入安静日志配置。"""
+    kwargs["disable"] = bool(kwargs.get("disable", False)) or should_disable_tqdm()
+    kwargs.setdefault("dynamic_ncols", True)
+    return kwargs
+
+
 def barrier():
     """在分布式环境下执行同步屏障。"""
     if is_distributed():
@@ -41,7 +59,6 @@ def barrier():
 
 def setup_for_distributed(is_main):
     """按主进程身份重写打印行为，同时保留原始 print 供 numba 等 JIT 框架使用。"""
-    import builtins
     original_print = builtins.print
 
     # 把原始 print 存到 builtins 模块属性上，供 numba 调用前临时恢复
@@ -69,13 +86,12 @@ def init_distributed_mode(args):
 
         args.distributed = True
         torch.cuda.set_device(args.local_rank)
-        # 显式设置超时为 7200s（2小时），覆盖 LLM 在线请求（最长 llm_timeout=1200s × 3次重试）
-        # 默认 1800s 在 rank 0 阻塞于 LLM HTTP 请求时会被 c10d rendezvous 心跳判定失联
+        # rank 0 可能执行耗时的全局聚类或手动簇细化，放宽 collective 超时。
         import datetime
         dist.init_process_group(
             backend="nccl",
             init_method="env://",
-            timeout=datetime.timedelta(seconds=43200),
+            timeout=datetime.timedelta(hours=12),
         )
         dist.barrier()
         setup_for_distributed(args.rank == 0)
@@ -84,7 +100,6 @@ def init_distributed_mode(args):
 def cleanup_distributed():
     """清理分布式进程组。"""
     if is_distributed():
-        dist.barrier()
         dist.destroy_process_group()
 
 
@@ -130,9 +145,9 @@ def wrap_model(model, device, distributed=False):
     """按运行模式包装模型为并行版本。"""
     if distributed:
         return DistributedDataParallel(model,
-                                    device_ids=[device.index], 
-                                    output_device=device.index,
-                                    find_unused_parameters=True)
+                                       device_ids=[device.index],
+                                       output_device=device.index,
+                                       find_unused_parameters=True)
     if torch.cuda.is_available() and torch.cuda.device_count() > 1:
         return nn.DataParallel(model)
     return model
@@ -179,13 +194,6 @@ def gather_tensor(tensor):
     for gathered_tensor, length in zip(gathered, lengths):
         chunks.append(gathered_tensor[:length])
     return torch.cat(chunks, dim=0)
-
-
-def gather_features_labels(features, labels):
-    """聚合所有进程上的特征与标签。"""
-    if not is_distributed():
-        return features, labels
-    return gather_tensor(features), gather_tensor(labels)
 
 
 class DistributedWeightedSampler(Sampler):

@@ -1,21 +1,12 @@
 import os
-import csv
-import json
-import copy
 import random
+
 import numpy as np
-import pandas as pd
-from tqdm import trange, tqdm
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader, RandomSampler, SequentialSampler, TensorDataset
-from transformers.modeling_outputs import SequenceClassifierOutput
-from transformers.optimization import AdamW, get_linear_schedule_with_warmup
-from transformers import AutoTokenizer, AutoModelForMaskedLM, AutoModel
-from sklearn.cluster import KMeans, AgglomerativeClustering
-from sklearn.metrics import confusion_matrix, normalized_mutual_info_score, adjusted_rand_score, accuracy_score
+from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
 from scipy.optimize import linear_sum_assignment
+from transformers.modeling_outputs import SequenceClassifierOutput
 
 def set_seed(seed: int) -> None:
     """设置项目全量随机种子，覆盖 Python / NumPy / PyTorch / CUDA。"""

@@ -59,6 +59,12 @@ class Data:
             for example in self.train_labeled_examples:
                 if example.label in label_map:
                     counts[label_map[example.label]] += 1
+            if (counts == 0).any():
+                missing = [
+                    self.known_label_list[idx]
+                    for idx in np.flatnonzero(counts == 0).tolist()
+                ]
+                raise ValueError(f"Known classes without labeled training samples: {missing}")
             epsilon = 1e-5
             weights = 1.0 / (counts + epsilon)
             weights = weights / np.mean(weights)
@@ -127,6 +133,21 @@ class Data:
             tokenizer=tokenizer
         )
 
+        # 外部数据按需加载。默认消融关闭时，不读取数据文件也不构造 DataLoader。
+        self._tokenizer = tokenizer
+        self.external_train_dataloader = None
+        self.external_eval_dataloader = None
+        self.external_num_labels = None
+
+    def load_external_data(self, args):
+        """仅在外部预训练确实需要执行时构建外部数据加载器。"""
+        if self.external_train_dataloader is not None:
+            return (
+                self.external_train_dataloader,
+                self.external_eval_dataloader,
+                self.external_num_labels,
+            )
+
         print(f"Loading External Dataset ({args.external_dataset}) for Pre-training...")
         # 外部数据集固定使用 ORIGINAL 策略且不带 speaker 信息。
         # 使用 SimpleNamespace 构造局部 args 副本，避免直接修改全局 args 对象。
@@ -134,37 +155,36 @@ class Data:
         ext_args.input_strategy = 'ORIGINAL'
         ext_args.with_speaker = False
 
-        self.external_data_dir = os.path.join(args.external_data_dir, args.external_dataset)
-        self.external_label_list = processor.get_labels(self.external_data_dir)
-        self.external_num_labels = len(self.external_label_list)
+        processor = DatasetProcessor()
+        external_data_dir = os.path.join(args.external_data_dir, args.external_dataset)
+        external_label_list = processor.get_labels(external_data_dir)
+        self.external_num_labels = len(external_label_list)
 
-        external_train_examples = processor.get_examples(self.external_data_dir, 'train')
-        external_eval_examples = processor.get_examples(self.external_data_dir, 'eval')
+        external_train_examples = processor.get_examples(external_data_dir, 'train')
+        external_eval_examples = processor.get_examples(external_data_dir, 'eval')
 
         self.external_train_dataloader = self.get_loader(
             external_train_examples, ext_args, 'train',
             max_seq_length=args.external_max_seq_length,
-            label_list=self.external_label_list,
+            label_list=external_label_list,
             batch_size=args.pretrain_batch_size,
-            tokenizer=tokenizer
-        )
-        self.external_train_full_dataloader = self.get_loader(
-            external_train_examples, ext_args, 'full',
-            max_seq_length=args.external_max_seq_length,
-            label_list=self.external_label_list,
-            batch_size=args.pretrain_batch_size,
-            tokenizer=tokenizer
+            tokenizer=self._tokenizer
         )
 
         self.external_eval_dataloader = self.get_loader(
             external_eval_examples, ext_args, 'eval',
             max_seq_length=args.external_max_seq_length,
-            label_list=self.external_label_list,
+            label_list=external_label_list,
             batch_size=args.eval_batch_size,
-            tokenizer=tokenizer
+            tokenizer=self._tokenizer
         )
         print(
             f"Loaded {len(external_train_examples)} external train examples and {len(external_eval_examples)} external eval examples.")
+        return (
+            self.external_train_dataloader,
+            self.external_eval_dataloader,
+            self.external_num_labels,
+        )
 
     def get_examples(self, processor, args, mode='train'):
         """按模式获取并划分内部数据样本。"""
@@ -253,19 +273,50 @@ class Data:
 
         return semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask
 
-    def get_semi_loader(self, semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, args):
+    def get_semi_loader(
+        self,
+        semi_input_ids,
+        semi_input_mask,
+        semi_segment_ids,
+        semi_label_ids,
+        semi_special_mask,
+        args,
+    ):
         """构建顺序遍历的半监督数据加载器。"""
         indices = torch.arange(len(semi_input_ids), dtype=torch.long)
-        semi_data = TensorDataset(semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, indices)
+        semi_data = TensorDataset(
+            semi_input_ids,
+            semi_input_mask,
+            semi_segment_ids,
+            semi_label_ids,
+            semi_special_mask,
+            indices,
+        )
         semi_sampler = SequentialSampler(semi_data)
         semi_dataloader = DataLoader(semi_data, sampler=semi_sampler, batch_size=args.train_batch_size)
 
         return semi_data, semi_dataloader
 
-    def get_semi_train_loader(self, semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, args, batch_size=None):
+    def get_semi_train_loader(
+        self,
+        semi_input_ids,
+        semi_input_mask,
+        semi_segment_ids,
+        semi_label_ids,
+        semi_special_mask,
+        args,
+        batch_size=None,
+    ):
         """构建训练阶段使用的半监督数据加载器。"""
         indices = torch.arange(len(semi_input_ids), dtype=torch.long)
-        semi_data = TensorDataset(semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask, indices)
+        semi_data = TensorDataset(
+            semi_input_ids,
+            semi_input_mask,
+            semi_segment_ids,
+            semi_label_ids,
+            semi_special_mask,
+            indices,
+        )
         batch_size = batch_size or args.train_batch_size
 
         if is_distributed() and args.distributed:
