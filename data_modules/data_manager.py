@@ -53,6 +53,27 @@ class Data:
         self.eval_examples = self.get_examples(processor, args, 'eval')
         self.test_examples = self.get_examples(processor, args, 'test')
 
+        if str(args.input_strategy).upper() == "CONTEXT":
+            train_dialogues = {
+                example.dialogue_id
+                for example in (
+                    list(self.train_labeled_examples)
+                    + list(self.train_unlabeled_examples)
+                )
+                if example.dialogue_id is not None
+            }
+            if (
+                len(train_dialogues) <= 1
+                and len(self.train_labeled_examples) + len(self.train_unlabeled_examples) > 100
+            ):
+                message = (
+                    "CONTEXT input has no recoverable dialogue boundaries. "
+                    "Add dialogue_id/conversation_id to the TSV or blank transcript separators."
+                )
+                if str(getattr(args, "context_boundary_policy", "strict")) == "strict":
+                    raise ValueError(message)
+                print(f"[Warning] {message} Proceeding because allow_flat was requested.")
+
         if self.n_known_cls > 0:
             label_map = {label: i for i, label in enumerate(self.known_label_list)}
             counts = np.zeros(self.n_known_cls)
@@ -106,16 +127,23 @@ class Data:
             self.train_distillation_full_dataloader = None
             self.class_weights = None
 
-        self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask = self.get_semi(
+        (
+            self.semi_input_ids,
+            self.semi_input_mask,
+            self.semi_segment_ids,
+            self.semi_label_ids,
+            self.semi_special_mask,
+            self.semi_speaker_ids,
+        ) = self.get_semi(
             self.train_labeled_examples, self.train_unlabeled_examples, args, tokenizer)
         self.train_semi_dataset, self.train_semi_dataloader = self.get_semi_loader(
-            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, args)
+            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, self.semi_speaker_ids, args)
         self.train_semi_pretrain_dataloader = self.get_semi_train_loader(
-            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask,
+            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, self.semi_speaker_ids,
             args, batch_size=args.pretrain_batch_size
         )
         self.train_semi_train_dataloader = self.get_semi_train_loader(
-            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, args
+            self.semi_input_ids, self.semi_input_mask, self.semi_segment_ids, self.semi_label_ids, self.semi_special_mask, self.semi_speaker_ids, args
         )
 
         self.eval_dataloader = self.get_loader(
@@ -205,6 +233,7 @@ class Data:
                     train_labeled_ids.extend(random.sample(pos, num))
 
                 train_labeled_examples, train_unlabeled_examples = [], []
+                train_labeled_ids = set(train_labeled_ids)
                 for idx, example in enumerate(ori_examples):
                     if idx in train_labeled_ids:
                         train_labeled_examples.append(example)
@@ -237,6 +266,7 @@ class Data:
             labeled_segment_ids = torch.tensor([f.segment_ids for f in labeled_features], dtype=torch.long)
             labeled_label_ids = torch.tensor([f.label_id for f in labeled_features], dtype=torch.long)
             labeled_special_mask = torch.tensor([f.special_tokens_mask for f in labeled_features], dtype=torch.long)
+            labeled_speaker_ids = torch.tensor([f.speaker_id for f in labeled_features], dtype=torch.long)
         else:
             labeled_features = None
             labeled_input_ids = None
@@ -244,6 +274,7 @@ class Data:
             labeled_segment_ids = None
             labeled_label_ids = None
             labeled_special_mask = None
+            labeled_speaker_ids = None
 
         unlabeled_features = convert_examples_to_features(args, unlabeled_examples, self.all_label_list,
                                                           args.internal_max_seq_length, tokenizer)
@@ -252,6 +283,7 @@ class Data:
         unlabeled_segment_ids = torch.tensor([f.segment_ids for f in unlabeled_features], dtype=torch.long)
         unlabeled_label_ids = torch.tensor([-1 for f in unlabeled_features], dtype=torch.long)
         unlabeled_special_mask = torch.tensor([f.special_tokens_mask for f in unlabeled_features], dtype=torch.long)
+        unlabeled_speaker_ids = torch.tensor([f.speaker_id for f in unlabeled_features], dtype=torch.long)
 
         if self.n_known_cls > 0:
             if labeled_input_ids is None or labeled_input_mask is None or labeled_segment_ids is None:
@@ -263,6 +295,7 @@ class Data:
             semi_segment_ids = torch.cat([labeled_segment_ids, unlabeled_segment_ids])
             semi_label_ids = torch.cat([labeled_label_ids, unlabeled_label_ids])
             semi_special_mask = torch.cat([labeled_special_mask, unlabeled_special_mask])
+            semi_speaker_ids = torch.cat([labeled_speaker_ids, unlabeled_speaker_ids])
 
         else:
             semi_input_ids = unlabeled_input_ids
@@ -270,8 +303,16 @@ class Data:
             semi_segment_ids = unlabeled_segment_ids
             semi_label_ids = unlabeled_label_ids
             semi_special_mask = unlabeled_special_mask
+            semi_speaker_ids = unlabeled_speaker_ids
 
-        return semi_input_ids, semi_input_mask, semi_segment_ids, semi_label_ids, semi_special_mask
+        return (
+            semi_input_ids,
+            semi_input_mask,
+            semi_segment_ids,
+            semi_label_ids,
+            semi_special_mask,
+            semi_speaker_ids,
+        )
 
     def get_semi_loader(
         self,
@@ -280,6 +321,7 @@ class Data:
         semi_segment_ids,
         semi_label_ids,
         semi_special_mask,
+        semi_speaker_ids,
         args,
     ):
         """构建顺序遍历的半监督数据加载器。"""
@@ -291,6 +333,7 @@ class Data:
             semi_label_ids,
             semi_special_mask,
             indices,
+            semi_speaker_ids,
         )
         semi_sampler = SequentialSampler(semi_data)
         semi_dataloader = DataLoader(semi_data, sampler=semi_sampler, batch_size=args.train_batch_size)
@@ -304,6 +347,7 @@ class Data:
         semi_segment_ids,
         semi_label_ids,
         semi_special_mask,
+        semi_speaker_ids,
         args,
         batch_size=None,
     ):
@@ -316,6 +360,7 @@ class Data:
             semi_label_ids,
             semi_special_mask,
             indices,
+            semi_speaker_ids,
         )
         batch_size = batch_size or args.train_batch_size
 
@@ -338,7 +383,16 @@ class Data:
         label_ids = torch.tensor([f.label_id for f in features], dtype=torch.long)
         special_tokens_mask = torch.tensor([f.special_tokens_mask for f in features], dtype=torch.long)
         indices = torch.arange(len(features), dtype=torch.long)
-        data = TensorDataset(input_ids, input_mask, segment_ids, label_ids, special_tokens_mask, indices)
+        speaker_ids = torch.tensor([feature.speaker_id for feature in features], dtype=torch.long)
+        data = TensorDataset(
+            input_ids,
+            input_mask,
+            segment_ids,
+            label_ids,
+            special_tokens_mask,
+            indices,
+            speaker_ids,
+        )
 
         if mode == 'train':
             if is_distributed() and args.distributed:
@@ -371,7 +425,20 @@ class Data:
 class InputExample(object):
     """单条训练/测试样本的结构化表示。"""
 
-    def __init__(self, guid, speaker, text_pre, text_a, text_next, text_b=None, label=None, speaker_pre=None, speaker_next=None):
+    def __init__(
+        self,
+        guid,
+        speaker,
+        text_pre,
+        text_a,
+        text_next,
+        text_b=None,
+        label=None,
+        speaker_pre=None,
+        speaker_next=None,
+        dialogue_id=None,
+        turn_id=None,
+    ):
         """构造单条输入样本。
 
         参数说明：
@@ -394,18 +461,21 @@ class InputExample(object):
         self.text_next = text_next
         self.text_b = text_b
         self.label = label
+        self.dialogue_id = dialogue_id
+        self.turn_id = turn_id
 
 
 class InputFeatures(object):
     """单条样本转换后的特征表示。"""
 
-    def __init__(self, input_ids, input_mask, segment_ids, label_id, special_tokens_mask):
+    def __init__(self, input_ids, input_mask, segment_ids, label_id, special_tokens_mask, speaker_id=0):
         """保存模型输入所需的各项特征。"""
         self.input_ids = input_ids
         self.input_mask = input_mask
         self.segment_ids = segment_ids
         self.label_id = label_id
         self.special_tokens_mask = special_tokens_mask
+        self.speaker_id = int(speaker_id)
 
 
 class DataProcessor(object):
@@ -447,10 +517,14 @@ class DatasetProcessor(DataProcessor):
 
         if "train.tsv" in docs:
             lines = self._read_tsv(os.path.join(data_dir, "train.tsv"))
+            header = [str(value).strip().lower() for value in lines[0]] if lines else []
+            label_index = header.index("label") if "label" in header else None
             for i in range(1, len(lines)):
                 line = lines[i]
                 if len(line) < 2: continue
-                if len(line) >= 3:
+                if label_index is not None and label_index < len(line):
+                    label = line[label_index]
+                elif len(line) >= 3:
                     label = line[2]
                 else:
                     label = line[1]
@@ -474,23 +548,64 @@ class DatasetProcessor(DataProcessor):
 
     def _create_examples(self, lines, set_type):
         """构造训练、验证或测试样本。"""
+        if not lines:
+            return []
+
+        header = [str(value).strip().lower() for value in lines[0]]
+        header_index = {name: idx for idx, name in enumerate(header)}
+        speaker_idx = header_index.get("speaker", 0)
+        text_idx = header_index.get("text", 1 if len(header) > 1 else 0)
+        label_idx = header_index.get("label", 2 if len(header) > 2 else 1)
+        dialogue_idx = next(
+            (
+                header_index[name]
+                for name in ("dialogue_id", "conversation_id", "transcript_id", "dialog_id")
+                if name in header_index
+            ),
+            None,
+        )
+
+        def parse_line(line):
+            if not line or max(speaker_idx, text_idx, label_idx) >= len(line):
+                return None
+            return {
+                "speaker": line[speaker_idx],
+                "text": line[text_idx],
+                "label": str(line[label_idx]).lower().strip(),
+                "dialogue": (
+                    str(line[dialogue_idx]).strip()
+                    if dialogue_idx is not None and dialogue_idx < len(line)
+                    else None
+                ),
+            }
+
+        # When no explicit conversation id exists, blank separator rows define
+        # transcript boundaries.  Target rows may be filtered later, but their
+        # raw label-0 neighbours remain available as context.
+        parsed = [None] * len(lines)
+        inferred_dialogue = 0
+        inferred_turn = 0
+        for raw_index in range(1, len(lines)):
+            fields = parse_line(lines[raw_index])
+            if fields is None or fields["label"] == "":
+                inferred_dialogue += 1
+                inferred_turn = 0
+                continue
+            fields["dialogue"] = fields["dialogue"] or f"{set_type}-{inferred_dialogue}"
+            fields["turn"] = inferred_turn
+            inferred_turn += 1
+            parsed[raw_index] = fields
+
         examples = []
         for i in range(1, len(lines)):
-            line = lines[i]
-            if len(line) < 2:
+            current = parsed[i]
+            if current is None:
                 continue
 
             guid = "%s-%s" % (set_type, i)
-            if len(line) >= 3:
-                speaker = line[0]
-                text_a = line[1]
-                label = line[2]
-            else:
-                speaker = "unk"
-                text_a = line[0]
-                label = line[1]
-
-            label = str(label).lower().strip()
+            speaker = current["speaker"] or "unk"
+            text_a = current["text"]
+            label = current["label"]
             # 空字符串对应 TSV 中的空白分隔行，需与 get_labels 保持一致同步过滤。
             if label in {'none', 'non-english', '0.0', '0', ''}:
                 continue
@@ -501,22 +616,16 @@ class DatasetProcessor(DataProcessor):
             speaker_next = None
 
             if i > 1:
-                prev_line = lines[i - 1]
-                if len(prev_line) >= 3:
-                    speaker_pre = prev_line[0]
-                    text_pre = prev_line[1]
-                elif len(prev_line) >= 2:
-                    speaker_pre = "unk"
-                    text_pre = prev_line[0]
+                previous = parsed[i - 1]
+                if previous is not None and previous["dialogue"] == current["dialogue"]:
+                    speaker_pre = previous["speaker"] or "unk"
+                    text_pre = previous["text"]
 
             if i < len(lines) - 1:
-                next_line = lines[i + 1]
-                if len(next_line) >= 3:
-                    speaker_next = next_line[0]
-                    text_next = next_line[1]
-                elif len(next_line) >= 2:
-                    speaker_next = "unk"
-                    text_next = next_line[0]
+                following = parsed[i + 1]
+                if following is not None and following["dialogue"] == current["dialogue"]:
+                    speaker_next = following["speaker"] or "unk"
+                    text_next = following["text"]
 
             examples.append(
                 InputExample(
@@ -528,7 +637,9 @@ class DatasetProcessor(DataProcessor):
                     text_b=None,
                     label=label,
                     speaker_pre=speaker_pre,
-                    speaker_next=speaker_next
+                    speaker_next=speaker_next,
+                    dialogue_id=current["dialogue"],
+                    turn_id=current["turn"],
                 ))
 
         return examples
@@ -661,7 +772,20 @@ def convert_examples_to_features(args, examples, label_list, max_seq_length, tok
                           input_mask=input_mask,
                           segment_ids=segment_ids,
                           label_id=label_id,
-                          special_tokens_mask=special_tokens_mask))
+                          special_tokens_mask=special_tokens_mask,
+                          speaker_id=(
+                              {
+                                  "t": 1,
+                                  "teacher": 1,
+                                  "s": 2,
+                                  "student": 2,
+                              }.get(
+                                  str(getattr(example, "speaker", "")).lower(),
+                                  0,
+                              )
+                              if bool(int(getattr(args, "with_speaker", 0)))
+                              else 0
+                          )))
     return features
 
 def _truncate_seq_pair(tokens_a, tokens_b, max_length):

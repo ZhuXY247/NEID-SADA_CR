@@ -77,6 +77,7 @@ class SequenceClassificationExplainer(BaseExplainer):
 
         self.internal_batch_size = None
         self.n_steps = 50
+        self.contrast_index = None
 
     @staticmethod
     def _get_id2label_and_label2id_dict(
@@ -103,8 +104,14 @@ class SequenceClassificationExplainer(BaseExplainer):
     def predicted_class_index(self) -> int:
         "Returns predicted class index (int) for model with last calculated `input_ids`"
         if len(self.input_ids) > 0:
-            # we call this before _forward() so it has to be calculated twice
-            preds = self.model(self.input_ids)[0]
+            model_inputs = {"input_ids": self.input_ids}
+            for name in ("attention_mask", "token_type_ids", "position_ids"):
+                value = getattr(self, name, None)
+                if value is not None:
+                    model_inputs[name] = value
+            # Visualization and predicted-target attribution must use the same
+            # exact segment/mask tensors as the IG forward path.
+            preds = self.model(**model_inputs)[0]
             self.pred_class = torch.argmax(torch.softmax(preds, dim=0)[0])
             return torch.argmax(torch.softmax(preds, dim=1)[0]).cpu().detach().numpy()
 
@@ -187,9 +194,17 @@ class SequenceClassificationExplainer(BaseExplainer):
             return torch.sigmoid(preds)[:, :]
 
         self.pred_probs = torch.softmax(preds, dim=1)[0][self.selected_index]
+        if self.contrast_index is not None:
+            return preds[:, self.selected_index] - preds[:, int(self.contrast_index)]
         return torch.softmax(preds, dim=1)[:, self.selected_index]
 
-    def _calculate_attributions(self, embeddings: Embedding, index: int = None, class_name: str = None):  # type: ignore
+    def _calculate_attributions(
+        self,
+        embeddings: Embedding,
+        index: int = None,
+        class_name: str = None,
+        contrast_index: int = None,
+    ):  # type: ignore
         """计算单文本输入的归因结果。"""
         (
             self.input_ids,
@@ -221,6 +236,7 @@ class SequenceClassificationExplainer(BaseExplainer):
                 self.selected_index = int(self.predicted_class_index)
         else:
             self.selected_index = int(self.predicted_class_index)
+        self.contrast_index = contrast_index
 
         reference_tokens = [token.replace("Ġ", "") for token in self.decode(self.input_ids)]
         lig = LIGAttributions(
@@ -247,6 +263,7 @@ class SequenceClassificationExplainer(BaseExplainer):
         text: str,
         index: int = None,
         class_name: str = None,
+        contrast_index: int = None,
         embedding_type: int = None,
     ) -> list:  # type: ignore
         """运行单文本解释流程并返回归因。"""
@@ -268,14 +285,172 @@ class SequenceClassificationExplainer(BaseExplainer):
 
         self.text = self._clean_text(text)
 
-        self._calculate_attributions(embeddings=embeddings, index=index, class_name=class_name)
+        self._calculate_attributions(
+            embeddings=embeddings,
+            index=index,
+            class_name=class_name,
+            contrast_index=contrast_index,
+        )
         return self.word_attributions  # type: ignore
+
+    def explain_tokenized(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        token_type_ids: torch.Tensor,
+        special_tokens_mask: torch.Tensor,
+        protected_tokens_mask: torch.Tensor = None,
+        index: int = None,
+        class_name: str = None,
+        contrast_index: int = None,
+        embedding_type: int = 0,
+        internal_batch_size: int = None,
+        n_steps: int = None,
+    ) -> list:
+        """Explain the exact dataloader token sequence without re-tokenizing.
+
+        CONTEXT inputs contain internal ``[SEP]`` tokens and a custom 0-1-0
+        segment layout.  Decoding them to text and tokenizing again can change
+        both positions and segments, so teacher masks must be derived directly
+        from the tensors that they supervise.
+        """
+        if n_steps:
+            self.n_steps = n_steps
+        if internal_batch_size:
+            self.internal_batch_size = internal_batch_size
+
+        tensors = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "token_type_ids": token_type_ids,
+            "special_tokens_mask": special_tokens_mask,
+        }
+        normalized = {}
+        for name, value in tensors.items():
+            value = torch.as_tensor(value, device=self.device, dtype=torch.long)
+            if value.ndim == 1:
+                value = value.unsqueeze(0)
+            if value.ndim != 2 or value.size(0) != 1:
+                raise ValueError(f"{name} must describe exactly one token sequence.")
+            normalized[name] = value
+        lengths = {value.size(1) for value in normalized.values()}
+        if len(lengths) != 1:
+            raise ValueError("Tokenized attribution tensors must have equal lengths.")
+        if not bool(normalized["attention_mask"].bool().all()):
+            raise ValueError(
+                "explain_tokenized expects padding to be removed before attribution."
+            )
+
+        self.input_ids = normalized["input_ids"]
+        self.attention_mask = normalized["attention_mask"]
+        self.token_type_ids = normalized["token_type_ids"]
+        special_mask = normalized["special_tokens_mask"].bool()
+        if protected_tokens_mask is None:
+            protected_mask = torch.zeros_like(special_mask)
+        else:
+            protected_mask = torch.as_tensor(
+                protected_tokens_mask,
+                device=self.device,
+                dtype=torch.long,
+            )
+            if protected_mask.ndim == 1:
+                protected_mask = protected_mask.unsqueeze(0)
+            if protected_mask.shape != special_mask.shape:
+                raise ValueError(
+                    "protected_tokens_mask must match special_tokens_mask."
+                )
+            protected_mask = protected_mask.bool()
+        mask_token_id = getattr(self.tokenizer, "mask_token_id", None)
+        if mask_token_id is None:
+            raise ValueError(
+                "SADA attribution requires a tokenizer with a [MASK] token."
+            )
+        # IG now follows the exact intervention used by Stage 3: ordinary
+        # tokens travel from [MASK] to the observed token, while every special
+        # token ([CLS], every internal [SEP], etc.) remains unchanged.
+        self.ref_input_ids = self.build_mask_reference(
+            self.input_ids,
+            special_mask | protected_mask,
+            int(mask_token_id),
+        )
+        self.ref_token_type_ids = self.token_type_ids.clone()
+        self.sep_idx = 0
+        (
+            self.position_ids,
+            self.ref_position_ids,
+        ) = self._make_input_reference_position_id_pair(self.input_ids)
+
+        if index is not None:
+            self.selected_index = int(index)
+        elif class_name is not None and class_name in self.label2id:
+            self.selected_index = int(self.label2id[class_name])
+        elif class_name is not None:
+            warnings.warn(
+                f"'{class_name}' is not found in self.label2id keys. "
+                "Defaulting to predicted index instead."
+            )
+            with torch.no_grad():
+                self.selected_index = int(self.predicted_class_index)
+        else:
+            with torch.no_grad():
+                self.selected_index = int(self.predicted_class_index)
+        self.contrast_index = contrast_index
+
+        if embedding_type == 1:
+            if self.accepts_position_ids and self.position_embeddings is not None:
+                embeddings = self.position_embeddings
+            else:
+                warnings.warn(
+                    "This model doesn't support position embeddings for attributions. "
+                    "Defaulting to word embeddings"
+                )
+                embeddings = self.word_embeddings
+        else:
+            embeddings = self.word_embeddings
+
+        reference_tokens = [
+            token.replace("Ġ", "") for token in self.decode(self.input_ids)
+        ]
+        lig = LIGAttributions(
+            custom_forward=self._forward,
+            embeddings=embeddings,
+            tokens=reference_tokens,
+            input_ids=self.input_ids,
+            ref_input_ids=self.ref_input_ids,
+            sep_id=self.sep_idx,
+            attention_mask=self.attention_mask,
+            position_ids=self.position_ids,
+            ref_position_ids=self.ref_position_ids,
+            token_type_ids=self.token_type_ids,
+            ref_token_type_ids=self.ref_token_type_ids,
+            internal_batch_size=self.internal_batch_size,
+            n_steps=self.n_steps,
+        )
+        lig.summarize()
+        self.attributions = lig
+        return self.word_attributions
+
+    @staticmethod
+    def build_mask_reference(input_ids, special_tokens_mask, mask_token_id):
+        """Replace only ordinary tokens by ``[MASK]`` for tokenized IG."""
+        input_ids = torch.as_tensor(input_ids)
+        special_tokens_mask = torch.as_tensor(
+            special_tokens_mask, device=input_ids.device, dtype=torch.bool
+        )
+        if input_ids.shape != special_tokens_mask.shape:
+            raise ValueError("input_ids and special_tokens_mask must have equal shapes.")
+        return torch.where(
+            special_tokens_mask,
+            input_ids,
+            torch.full_like(input_ids, int(mask_token_id)),
+        )
 
     def __call__(
         self,
         text: str,
         index: int = None,
         class_name: str = None,
+        contrast_index: int = None,
         embedding_type: int = 0,
         internal_batch_size: int = None,
         n_steps: int = None,
@@ -314,7 +489,13 @@ class SequenceClassificationExplainer(BaseExplainer):
             self.n_steps = n_steps
         if internal_batch_size:
             self.internal_batch_size = internal_batch_size
-        return self._run(text, index, class_name, embedding_type=embedding_type)
+        return self._run(
+            text,
+            index,
+            class_name,
+            contrast_index=contrast_index,
+            embedding_type=embedding_type,
+        )
 
     def __str__(self):
         """返回解释器的字符串表示。"""
@@ -374,6 +555,7 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
             embeddings: Embedding,
             index: int = None,
             class_name: str = None,
+            contrast_index: int = None,
             flip_sign: bool = False,
     ):  # type: ignore
         """计算三段式输入的归因结果。"""
@@ -424,6 +606,7 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
                 self.selected_index = int(self.predicted_class_index)
         else:
             self.selected_index = int(self.predicted_class_index)
+        self.contrast_index = contrast_index
 
         # 6. 调用 Captum 的 LIG 进行计算
         reference_tokens = [token.replace("Ġ", "") for token in self.decode(self.input_ids)]
@@ -456,6 +639,7 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
             text_next: str,
             index: int = None,
             class_name: str = None,
+            contrast_index: int = None,
             embedding_type: int = None,
             flip_sign: bool = False,
     ) -> list:  # type: ignore
@@ -484,6 +668,7 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
             embeddings=embeddings,
             index=index,
             class_name=class_name,
+            contrast_index=contrast_index,
             flip_sign=flip_sign,
         )
         return self.word_attributions
@@ -496,6 +681,7 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
             text: str = None,
             index: int = None,
             class_name: str = None,
+            contrast_index: int = None,
             embedding_type: int = 0,
             internal_batch_size: int = None,
             n_steps: int = None,
@@ -525,6 +711,6 @@ class TripletSequenceClassificationExplainer(SequenceClassificationExplainer):
             embedding_type=embedding_type,
             index=index,
             class_name=class_name,
+            contrast_index=contrast_index,
             flip_sign=flip_sign,
         )
-

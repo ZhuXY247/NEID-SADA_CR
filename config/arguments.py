@@ -1,5 +1,11 @@
 from argparse import ArgumentParser
 
+from utils.augmentation_policy import (
+    DEFAULT_RANDOM_MASK_RATIO,
+    DEFAULT_RANDOM_REPLACE_RATIO,
+    DEFAULT_RANDOM_SWAP_RATIO,
+)
+
 
 def init_model():
     """构建项目统一命令行参数解析器。"""
@@ -16,6 +22,25 @@ def init_model():
                               help="Root directory for metrics and cluster-refinement artifacts.")
     output_group.add_argument("--cache_dir", default="outputs/cache", type=str,
                               help="Root directory for reproducible intermediate caches.")
+    output_group.add_argument(
+        "--stage3_eval_only",
+        default=0,
+        type=int,
+        choices=[0, 1],
+        help=(
+            "Load a saved Stage-3 inference bundle and run test evaluation "
+            "without executing any training stage."
+        ),
+    )
+    output_group.add_argument(
+        "--stage3_eval_model_dir",
+        default="",
+        type=str,
+        help=(
+            "Optional Stage-3 inference bundle directory for --stage3_eval_only; "
+            "defaults to this experiment's outputs/models/.../stage3_final."
+        ),
+    )
     parser.add_argument("--internal_data_dir", default='data', type=str,
                         help="The input data dir. Should contain the .csv files (or other data files) for the task.")
 
@@ -73,9 +98,6 @@ def init_model():
     parser.add_argument("--labeled_ratio", default=0.1, type=float,
                         help="The ratio of labeled samples.")
     
-    parser.add_argument("--rtr_prob", default=0.25, type=float,
-                        help="Probability for random token replacement")
-
     parser.add_argument("--pretrain_batch_size", default=64, type=int,
                         help="Batch size for pre-training")
 
@@ -94,31 +116,28 @@ def init_model():
 
     parser.add_argument("--wait_patient", default=20, type=int,
                         help="Patient steps for Early Stop in pretraining.") 
+    parser.add_argument("--internal_pretrain_patience", default=5, type=int,
+                        help="Early-stop patience for full-coverage internal Step 1 epochs.")
 
     parser.add_argument("--num_pretrain_epochs", default=100, type=int,
                         help="The pre-training epochs.")
 
-    parser.add_argument("--num_distillate_epochs", default=50, type=int,
-                        help="The distillation epochs.")
+    parser.add_argument("--num_distillate_epochs", default=30, type=int,
+                        help="Maximum epoch candidates evaluated by Step-2 stratified K-fold; final full-data refit uses the selected epoch count.")
 
     parser.add_argument("--num_train_epochs", default=34, type=int,
                         help="The training epochs.")
 
-    parser.add_argument("--repr_warmup_enabled", type=int, default=0, choices=[0, 1],
-                        help="Enable Stage 1.5 representation warm-up before SADA/Stage 3.")
-    parser.add_argument("--repr_warmup_force_rerun", type=int, default=0, choices=[0, 1],
-                        help="Delete any cached Stage 1.5 warm-up checkpoint and rerun the stage.")
-    parser.add_argument("--repr_warmup_epochs", default=5, type=int,
-                        help="Number of Stage 1.5 representation warm-up epochs.")
-    parser.add_argument("--repr_warmup_instance_epochs", default=2, type=int,
-                        help="Warm-up epochs using instance positives before mutual-kNN.")
+    parser.add_argument("--repr_warmup_epochs", default=3, type=int,
+                        help="Fixed-objective Step-1.5 calibration epochs; three is the validated TalkMoves setting.")
+    parser.add_argument("--repr_warmup_schedule_epochs", default=8, type=int,
+                        help="Linear-LR horizon; eight preserves the LR trajectory of the validated first three epochs.")
 
     parser.add_argument("--lr_pre", default=5e-5, type=float,
                         help="The learning rate for pre-training.")
 
     parser.add_argument("--lr_distill", default=1e-3, type=float,
-                        help="The learning rate for Stage 2 student (NoiseGenerator) distillation. "
-                             "NoiseGenerator is randomly initialized, so it needs a much larger lr than fine-tuning.")
+                        help="Learning rate for the randomly initialized Stage-2 NoiseRanker.")
 
     parser.add_argument("--stage3_backbone_lr", default=1e-6, type=float,
                         help="Learning rate for the BERT encoder during Stage 3.")
@@ -126,26 +145,33 @@ def init_model():
     parser.add_argument("--stage3_projection_lr", default=1e-5, type=float,
                         help="Learning rate for the projection head during Stage 3.")
 
-    parser.add_argument("--lr_repr_warmup", default=1e-5, type=float,
-                        help="Learning rate for Stage 1.5 representation warm-up.")
+    parser.add_argument("--stage3_warmup_epochs", default=2.0, type=float,
+                        help="Fixed Stage-3 warmup length in epochs; independent of "
+                             "warmup_proportion and num_train_epochs.")
 
+    parser.add_argument("--lr_repr_warmup", default=1e-5, type=float,
+                        help="Learning rate for Step-1.5 context/projection/classifier heads.")
     parser.add_argument("--repr_warmup_temp", default=0.07, type=float,
-                        help="Contrastive temperature for Stage 1.5 representation warm-up.")
+                        help="Contrastive temperature for Step 1.5.")
     parser.add_argument("--repr_warmup_discovery_weight", default=1.0, type=float,
-                        help="Weight for the instance/mutual-neighbor discovery branch in Stage 1.5.")
-    parser.add_argument("--repr_warmup_neighbor_k", default=10, type=int,
-                        help="Top-k neighbors used to build mutual-neighbor positives in Stage 1.5.")
-    parser.add_argument("--repr_warmup_neighbor_chunk_size", default=512, type=int,
-                        help="Chunk size for GPU top-k neighbor search in Stage 1.5.")
+                        help="Weight for all-sample same-instance dropout contrast in Step 1.5.")
     parser.add_argument("--repr_warmup_sup_weight", default=0.35, type=float,
-                        help="Weight for labeled-known supervised contrastive loss in Stage 1.5.")
+                        help="Weight for known supervised contrastive learning in Step 1.5.")
     parser.add_argument("--repr_warmup_ce_weight", default=0.1, type=float,
-                        help="Weight for light known-only CE anchoring in Stage 1.5.")
+                        help="Weight for the known semantic classifier in Step 1.5.")
 
     parser.add_argument(
         "--view_strategy",
         default="SADA",
-        choices=["SADA", "rtr", "shuffle", "none"],
+        choices=[
+            "SADA",
+            "random_replace",
+            "random_mask",
+            "context_dropout",
+            "dropout",
+            "random_swap",
+            "none",
+        ],
         help="Dual-view construction strategy for Stage 3.",
     )
 
@@ -155,26 +181,65 @@ def init_model():
         choices=["CONTEXT", "ORIGINAL"],
         help="Internal sample text construction strategy.",
     )
+    parser.add_argument(
+        "--context_boundary_policy",
+        default="allow_flat",
+        choices=["strict", "allow_flat"],
+        help="allow_flat preserves legacy flat TSV behavior with a warning; strict refuses CONTEXT training when transcript boundaries are unavailable.",
+    )
 
-    parser.add_argument("--with_speaker", default=1, type=int, choices=[0, 1],
-                        help="Whether to include speaker markers: 1=yes, 0=no.")
+    parser.add_argument(
+        "--with_speaker",
+        default=1,
+        type=int,
+        choices=[0, 1],
+        help=(
+            "Single speaker-information switch for Steps 1-3: 1 enables "
+            "speaker markers and role IDs; 0 removes/ignores both."
+        ),
+    )
 
     parser.add_argument("--grad_clip", default=1, type=float,
                         help="Value for gradient clipping.")
 
-    # 统一控制教师标签、学生噪声建模和 Stage 3 whole-word masking 的强度。
-    parser.add_argument("--noise_ratio", "--ratio", "--mask_threshold", dest="noise_ratio", default=0.35, type=float,
-                        help="Unified noise ratio used consistently in teacher noise labeling, student noise modeling, "
-                             "and Stage 3 whole-word masking.")
+    # SADA 独有的语义掩盖比例；随机对照不读取该参数。
+    parser.add_argument("--noise_ratio", default=0.35, type=float,
+                        help="SADA-only Stage-3 mask budget; Step-2 learns one ratio-independent noise ranking.")
+    parser.add_argument(
+        "--random_mask_ratio",
+        default=DEFAULT_RANDOM_MASK_RATIO,
+        type=float,
+        help="Fixed whole-word masking ratio for the random-mask baseline.",
+    )
+    parser.add_argument(
+        "--random_replace_ratio",
+        default=DEFAULT_RANDOM_REPLACE_RATIO,
+        type=float,
+        help="Fixed token replacement ratio for the random-replace baseline.",
+    )
+    parser.add_argument(
+        "--random_swap_ratio",
+        default=DEFAULT_RANDOM_SWAP_RATIO,
+        type=float,
+        help="Fixed ordinary-token swap ratio for the random-swap baseline.",
+    )
 
-    parser.add_argument("--with_pos", default=0, type=int, choices=[0, 1],
-                        help="Enable POS tagging filter for IG mask: 1=yes, 0=no.")
-
-    parser.add_argument("--with_abs", default=0, type=int, choices=[0, 1],
-                        help="Use absolute IG scores: 1=yes, 0=no.")
-
-    parser.add_argument("--is_continuous", default=0, type=int, choices=[0, 1],
-                        help="Use continuous span masking: 1=yes, 0=no.")
+    parser.add_argument(
+        "--attribution_target",
+        default="true_margin",
+        choices=["true_margin", "true_class", "predicted"],
+        help="Teacher attribution target. true_margin explains the true-class logit against its strongest rival.",
+    )
+    parser.add_argument("--sada_mask_cv_folds", default=5, type=int,
+                        help="Requested label-stratified K-fold count for production Step-2 epoch selection; capped by the smallest usable label.")
+    parser.add_argument("--distillation_patience", default=8, type=int,
+                        help="Consecutive non-improving label-macro dev epochs before one production Step-2 CV fold stops.")
+    parser.add_argument(
+        "--distillation_rank_margin",
+        default=0.1,
+        type=float,
+        help="Required Student score margin for teacher-ordered word pairs.",
+    )
 
     parser.add_argument("--use_transformer_student", default=1, type=int, choices=[0, 1],
                         help="Student architecture ablation: 1=Transformer, 0=MLP.")
@@ -185,95 +250,151 @@ def init_model():
     parser.add_argument("--student_num_layers", default=2, type=int,
                         help="Number of transformer layers in student model")
     
-    parser.add_argument("--packet_topk_representatives", default=8, type=int,
-                        help="Number of representative examples included per unknown-cluster packet.")
-
-    # ================== 簇细化模式（四组对照实验开关）==================
-    # none      : w/o Refine          —— 不重组，保持 KMeans 几何簇
-    # random    : +Random Refine      —— 随机 keep/merge/split（排除“任何重组都有效”）
-    # geometric : +Geometric Refine   —— 簇内方差/簇间相似度的纯几何规则重组
-    # llm       : +LLM Refine (ours)  —— LLM 话语功能级语义重组
-    # 四组最终簇数均归一到真实未知类数，唯一变量是“成员重组依据”。
-    parser.add_argument("--refine_mode", default="none", type=str,
-                        choices=["none", "random", "geometric", "llm"],
-                        help="Stage-3 unknown-cluster refinement mode: "
-                             "none=w/o Refine, random=+Random Refine, "
-                             "geometric=+Geometric Refine, llm=+LLM Refine (ours).")
-
-    parser.add_argument("--llm_enabled", action="store_true",
-                        help="Enable cluster-level LLM refinement. Use with --llm_mode to choose online API or offline replay.")
-
-    parser.add_argument("--llm_mode", default="offline", type=str,
-                        choices=["offline", "online"],
-                        help="LLM refinement mode: offline JSON replay or online HTTP API call.")
-
-    parser.add_argument("--llm_decisions", default=None, type=str,
-                        help="Optional replay JSON override. By default it is stored under the experiment results directory.")
-
-    parser.add_argument("--llm_url", default=None, type=str,
-                        help="HTTP endpoint used for online cluster-level LLM refinement.")
-
-    parser.add_argument("--llm_model", default=None, type=str,
-                        help="Model name sent to the online LLM API payload.")
-
-    parser.add_argument("--llm_key", default=None, type=str,
-                        help="Bearer token used for online LLM API authentication. Prefer --llm_key_env when possible.")
-
-    parser.add_argument("--llm_key_env", default="LLM_API_KEY", type=str,
-                        help="Environment variable name used to resolve the online LLM API bearer token.")
-
-    parser.add_argument("--llm_url_env", default="LLM_API_URL", type=str,
-                        help="Environment variable name used to resolve the online LLM API URL.")
-
-    parser.add_argument("--llm_model_env", default="LLM_API_MODEL", type=str,
-                        help="Environment variable name used to resolve the online LLM API model name.")
-
-    parser.add_argument("--llm_env_file", default=".env", type=str,
-                        help="Path to a .env file used to load online LLM API configuration.")
-
-    parser.add_argument("--llm_timeout", default=240, type=int,
-                        help="Timeout in seconds for online LLM API requests.")
-
-    parser.add_argument("--llm_headers", default=None, type=str,
-                        help="Optional JSON object string of extra HTTP headers for the online LLM API.")
-
-    parser.add_argument("--llm_fallback", action="store_true",
-                        help="If online API refinement fails, fall back to --llm_decisions when available.")
-
-    parser.add_argument("--llm_fail_open", action="store_true",
-                        help="If online refinement fails and no replay JSON is available, continue training without LLM decisions.")
-
-    # ============ 单中心 + 全局几何软分配 ============
-    parser.add_argument("--known_proto_weight", type=float, default=0.35,
-                        help="known-center 监督权重；发现分支按 (1-known_proto_weight) 加权")
-    parser.add_argument("--known_proto_warmup_epochs", type=int, default=5,
+    # ============ 过量微质心 + 动态逻辑分组 + 全局几何软分配 ============
+    parser.add_argument("--known_proto_weight", type=float, default=0.08,
+                        help="known-center 监督锚点权重；应保持低于发现分支，避免无标签表示被已知中心吸收。")
+    parser.add_argument("--known_proto_warmup_epochs", type=int, default=0,
                         help="Stage 3 中 known-center 监督权重线性增至目标值所需 epoch。")
     parser.add_argument("--student_temp", type=float, default=0.2,
-                        help="labeled-known 全中心 CE 的 centroid logits 温度")
-    parser.add_argument("--assignment_temperature", type=float, default=0.5,
-                        help="全局几何 cost 转为软分配概率时的温度")
+                        help="labeled-known 仅在 known 中心内做 CE 时的 centroid logits 温度")
+    parser.add_argument("--augmentation_weight", type=float, default=0.5,
+                        help="clean 教师单向约束增强视图的权重。")
+    parser.add_argument("--view_positive_weight", type=float, default=0.25,
+                        help="所有真实双视图策略共享：同一样本 clean(x)->aug(x) 的特征级正对权重；none 自动为零。")
+    parser.add_argument("--view_positive_temperature", type=float, default=0.2,
+                        help="同样本 clean-to-augmentation 正样本 logistic cosine 温度。")
+    parser.add_argument("--semantic_multi_positive_weight", type=float, default=0.5,
+                        help="所有增强策略共享：clean A-B 语义边与跨端点 aug(A)->B、aug(B)->A 对齐权重；不交换伪标签。")
+    parser.add_argument("--semantic_multi_positive_temperature", type=float, default=0.2,
+                        help="正样本 logistic cosine alignment 的温度。")
+    parser.add_argument("--semantic_pair_refresh_epochs", type=int, default=4,
+                        help="重新在干净表示空间挖掘跨样本语义对的轮次间隔。")
+    parser.add_argument("--semantic_pair_neighbor_k", type=int, default=10,
+                        help="干净跨样本语义对的 reciprocal-kNN 候选数。")
+    parser.add_argument("--semantic_pair_neighbor_chunk_size", type=int, default=256,
+                        help="干净表示近邻搜索的分块大小。")
+    parser.add_argument("--semantic_pair_max_samples", type=int, default=8192,
+                        help="每次精确 reciprocal-kNN 的微簇均衡样本上限，避免大数据集二次复杂度失控。")
+    parser.add_argument("--semantic_pair_min_novelty", type=float, default=0.5,
+                        help="进入跨样本语义图的最低 novelty。")
+    parser.add_argument("--semantic_pair_min_feature_similarity", type=float, default=0.5,
+                        help="reciprocal pair 的最低干净特征余弦相似度。")
+    parser.add_argument("--semantic_pair_min_assignment_similarity", type=float, default=0.3,
+                        help="reciprocal pair 的最低 unknown 条件软分配余弦相似度。")
+    parser.add_argument("--assignment_temperature", type=float, default=0.2,
+                        help="Assignment Builder 每轮生成唯一冻结 q 的温度。")
+    parser.add_argument("--routing_assignment_loss_weight", type=float, default=1.0,
+                        help="无标签 known/unknown 路由与 known 条件类别 KL 的独立权重。")
+    parser.add_argument("--unknown_group_assignment_loss_weight", type=float, default=0.5,
+                        help="unknown 分支内部 logical-group 条件 KL 的独立权重。")
+    parser.add_argument("--within_group_micro_loss_weight", type=float, default=0.25,
+                        help="已合并 logical group 内 micro 条件 KL 的独立权重；singleton 时严格为零。")
+    parser.add_argument("--novelty_gate_enabled", type=int, default=1, choices=[0, 1],
+                        help="使用 labeled-known 距离分布校准无标签样本的 known/unknown 软质量。")
+    parser.add_argument("--novelty_anchor_enabled", type=int, default=1, choices=[0, 1],
+                        help="融合首轮固定 novelty evidence，防止动态伪标签自反馈吞噬 unknown 分支。")
+    parser.add_argument("--novelty_anchor_weight", type=float, default=0.7,
+                        help="固定 novelty anchor 在后续 gate 中的融合权重。")
+    parser.add_argument("--novelty_known_quantile", type=float, default=0.95,
+                        help="known support radius 的类内距离分位点。")
+    parser.add_argument("--novelty_gate_temperature", type=float, default=0.5,
+                        help="标准化 known-support residual 转换为新类概率时的温度。")
+    parser.add_argument("--novelty_min_robust_scale", type=float, default=0.02,
+                        help="known 类距离 IQR/MAD 标准化尺度的数值下限。")
+    parser.add_argument("--novelty_gate_margin", type=float, default=0.0,
+                        help="新类概率门控相对 known radius 的额外距离 margin。")
+    parser.add_argument("--centroid_ema", type=float, default=0.9,
+                        help="unknown soft-mean 更新保留旧中心的唯一全局 EMA 系数。")
+    parser.add_argument("--known_centroid_ema", type=float, default=0.9,
+                        help="known 中心根据 labeled one-hot 与 hidden-known soft q 更新时保留旧中心的 EMA 系数。")
+    parser.add_argument("--known_centroid_labeled_anchor_weight", type=float, default=0.5,
+                        help="每个 known 中心 M-step 中 class-balanced labeled 均值的固定占比；其余占比给 unlabeled soft q。")
+    parser.add_argument("--stage3_labeled_batch_ratio", type=float, default=0.10,
+                        help="两流 batch sampler 中 labeled-known 样本比例。")
+    parser.add_argument("--stage3_freeze_backbone_epochs", type=int, default=2,
+                        help="Stage 3 开始时仅训练当前表示头/context 模块的 epoch 数。")
+    parser.add_argument("--capacity_branch_min_anchor_ratio", type=float, default=0.5,
+                        help="canonical p 的 unknown hard 与 soft 分支同时判定全局坡缩时，各自相对 p0 的最低比例。")
+    parser.add_argument("--capacity_row_severe_anchor_ratio", type=float, default=0.10,
+                        help="单簇 hard 或 soft 占用相对自身 p0 的严重耗尽比例。")
+    parser.add_argument("--capacity_row_joint_anchor_ratio", type=float, default=0.20,
+                        help="单簇 hard 与 soft 同时低于自身 p0 时的普通耗尽比例。")
+    parser.add_argument("--capacity_patience", type=int, default=2,
+                        help="capacity 异常必须持续的 canonical p 轮数。")
+    parser.add_argument("--capacity_recovery_confirm_epochs", type=int, default=2,
+                        help="reseed 后需要连续健康多少轮才结束退化周期。")
+    parser.add_argument("--capacity_anchor_min_soft_share", type=float, default=1e-4,
+                        help="p0 中每个 unknown 行建立锚点所需的最低 soft share。")
+    parser.add_argument("--capacity_anchor_min_branch_fraction", type=float, default=1e-4,
+                        help="p0 中 unknown 分支建立锚点所需的最低 soft mass。")
+    parser.add_argument("--context_fusion_enabled", type=int, default=1, choices=[0, 1],
+                        help="使用 current-aware gated context pooling 替代纯 CLS 表示。")
+    parser.add_argument("--context_dropout_prob", type=float, default=0.20,
+                        help="context_dropout 基线中独立删除前/后上下文的概率。")
+    parser.add_argument("--unknown_k_mode", default="estimate", choices=["fixed", "estimate"],
+                        help="estimate 从正 residual 临时模式自动确定初始微质心容量；fixed 仅用于显式容量消融。")
+    parser.add_argument("--unknown_k_duplicate_similarity", type=float, default=0.97,
+                        help="unknown-K active-set 中判断中心冗余的余弦阈值。")
+    parser.add_argument("--unknown_k_low_mass_ratio", type=float, default=0.02,
+                        help="unknown-K 诊断中的相对低质量阈值；低质量本身不会触发删除。")
+    parser.add_argument("--unknown_prototype_count", type=int, default=0,
+                        help="fixed 模式的 unknown 微质心数；estimate 模式忽略该值，0 绝不读取真实 unknown K。")
+    parser.add_argument("--prototype_grouping_enabled", type=int, default=1, choices=[0, 1],
+                        help="将过量 unknown 微质心动态组织为类别组，质心向量仍独立 EMA 更新。")
+    parser.add_argument("--grouping_min_novelty", type=float, default=0.5,
+                        help="参与 unknown 原型分组图的最低 novelty evidence。")
+    parser.add_argument("--grouping_assignment_overlap_weight", type=float, default=0.7,
+                        help="group-level soft Assignment affinity 中 overlap coefficient 的权重；其余权重给 weighted Jaccard。")
+    parser.add_argument("--grouping_semantic_overlap_weight", type=float, default=0.7,
+                        help="group-level Semantic affinity 中 overlap coefficient 的权重。")
+    parser.add_argument("--grouping_merge_threshold", type=float, default=0.5,
+                        help="logical group reciprocal-best 候选所需的最低 soft Assignment affinity。")
+    parser.add_argument("--grouping_min_common_mass", type=float, default=2.0,
+                        help="logical group 候选所需的最低软共同有效样本质量。")
+    parser.add_argument("--grouping_min_relative_margin", type=float, default=0.1,
+                        help="双方最佳 partner 相对第二名所需的最低尺度无关排序差距。")
+    parser.add_argument("--grouping_preference_patience", type=int, default=2,
+                        help="logical groups 连续互为合格最佳 partner 的轮数。")
+    parser.add_argument("--grouping_warmup_epochs", type=int, default=3,
+                        help="前若干轮保持每个 unknown 微质心为独立组。")
+    parser.add_argument("--grouping_freeze_epoch", type=int, default=0,
+                        help="达到该轮后冻结 prototype-to-group 映射；0 表示训练全程允许继续融合。")
+    parser.add_argument("--grouping_stability_patience", type=int, default=3,
+                        help="分组连续稳定轮数诊断；开启 stability freeze 时也作为冻结耐心。")
+    parser.add_argument("--grouping_freeze_on_stability", type=int, default=0, choices=[0, 1],
+                        help="是否在分组稳定后提前冻结；默认关闭以允许训练后期继续无上限融合。")
+    parser.add_argument("--grouping_semantic_evidence_enabled", type=int, default=1, choices=[0, 1],
+                        help="用 clean semantic pair 裁决排序模糊或存在冲突的 group-level Assignment 候选。")
+    parser.add_argument("--grouping_semantic_confirm_threshold", type=float, default=0.1,
+                        help="Semantic evidence 可确认或否决模糊候选所需的最低 group affinity。")
+    parser.add_argument("--grouping_semantic_min_common_mass", type=float, default=2.0,
+                        help="Semantic evidence 可参与裁决所需的最低去重跨组 pair 质量。")
+    parser.add_argument("--grouping_semantic_shadow_mode", type=int, default=0, choices=[0, 1],
+                        help="只记录 Semantic group evidence，不让其参与模糊边确认或冲突否决。")
+    parser.add_argument("--unknown_reseed_enabled", type=int, default=1, choices=[0, 1],
+                        help="是否允许逐行重播种；prototype grouping 开启时逐行控制自动停用，只保留 unknown 总分支健康控制。")
+    parser.add_argument("--unknown_reseed_distortion_cap", type=float, default=0.01,
+                        help="reseed 候选允许的 fixed-responsibility 失真相对增幅。")
     parser.add_argument("--assignment_chunk_size", type=int, default=4096,
                         help="全局几何软分配的分块样本数，仅影响内存占用")
-    parser.add_argument("--init_overcluster_factor", type=int, default=3,
-                        help="初始化时临时 micro-cluster 数量相对最终类别数的倍数。")
+    parser.add_argument("--init_overcluster_factor", type=int, default=6,
+                        help="init_micro_cluster_count=0 时，相对已知训练类别数的临时 KMeans 倍数消融。")
+    parser.add_argument("--init_micro_cluster_count", type=int, default=60,
+                        help="临时 KMeans 的显式簇数；0 才启用已知类数×factor，绝不读取测试真实总 K。")
     parser.add_argument("--init_kmeans_n_init", type=int, default=10,
                         help="初始化临时 KMeans 的重复次数。")
     parser.add_argument("--init_kmeans_max_iter", type=int, default=100,
                         help="初始化临时 KMeans 的最大迭代次数。")
-    parser.add_argument("--init_known_radius_quantile", type=float, default=0.95,
+    parser.add_argument("--init_known_radius_quantile", type=float, default=0.9,
                         help="由 labeled-known 类内距离估计 known 覆盖半径的分位点。")
     parser.add_argument("--init_refine_steps", type=int, default=3,
-                        help="unknown seeds 选出后的 constrained soft-KMeans 迭代次数。")
+                        help="unknown seeds 选出后的 soft-KMeans 初始化迭代次数。")
+    parser.add_argument("--init_seed_momentum", type=float, default=0.7,
+                        help="初始化 refinement 中保留 residual seed 方向的 EMA 系数。")
     parser.add_argument("--init_duplicate_similarity", type=float, default=0.98,
                         help="触发重复 unknown seed 重播种的余弦相似度。")
     parser.add_argument("--init_min_mass_ratio", type=float, default=0.01,
                         help="触发 dead unknown seed 重播种的相对平均责任质量下限。")
-    parser.add_argument("--resampling_start_epoch", type=int, default=8,
-                        help="可选中心频率重采样开始的 epoch")
-    parser.add_argument("--resampling_every", type=int, default=10,
-                        help="启用中心频率重采样后，每隔多少个 epoch 刷新采样权重")
-    parser.add_argument("--enable_resampling", type=int, default=0, choices=[0, 1],
-                        help="是否按中心分配频率重采样：1=开，0=关；只改变采样器，不改变损失。")
     parser.add_argument("--visualize_refine", type=int, default=0, choices=[0, 1],
                         help="refine epoch 是否输出 UMAP 可视化：1=开 0=关")
     parser.add_argument("--collapse_diag_epochs", type=int, default=12,
@@ -292,4 +413,6 @@ def init_model():
                         help="表示空间 kNN label purity 的邻居数。")
     parser.add_argument("--feature_diag_kmeans_n_init", type=int, default=10,
                         help="表示空间 oracle KMeans 诊断的 n_init。")
+    parser.add_argument("--test_eval_every_epoch", type=int, default=1, choices=[0, 1],
+                        help="每轮评估 test 仅观察训练曲线；无论开关都不按测试指标挑选 checkpoint。")
     return parser

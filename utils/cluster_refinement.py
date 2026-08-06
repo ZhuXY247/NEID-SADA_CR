@@ -2,6 +2,7 @@ import json
 import os
 import hashlib
 import random
+import re
 import urllib.error
 import urllib.request
 
@@ -30,22 +31,23 @@ class ClusterPacketBuilder:
 
     @staticmethod
     def _is_valid_utterance(text_a):
-        """判断当前句（text_a）是否有实质内容，过滤以下情况：
-        1. 空字符串或纯空白
-        2. 纯数字（单个或多个连续数字）
-        
-        注：不再按 token 数过滤，因为有上下文补充。
-        """
+        """Keep every non-empty utterance, including mathematical expressions."""
         if not isinstance(text_a, str):
             return False
         stripped = text_a.strip()
         if not stripped:
             return False
-        if stripped.isdigit():
-            return False
         return True
 
-    def build(self, features, examples, assignments, centroids):
+    def build(
+        self,
+        features,
+        examples,
+        assignments,
+        centroids,
+        selection_strategy="nearest",
+        mmr_relevance_weight=0.7,
+    ):
         """根据聚类结果构建簇级信息包。
 
         新结构：每个 cluster 包含一个 examples 数组，每个 example 包含：
@@ -106,7 +108,50 @@ class ClusterPacketBuilder:
                 continue
 
             cluster_sims = sim_matrix[member_indices, cluster_id]
-            rep_order = torch.argsort(cluster_sims, descending=True)
+            if selection_strategy == "nearest":
+                rep_order = torch.argsort(cluster_sims, descending=True)
+            elif selection_strategy == "mmr":
+                # NILC-style diverse representatives: retain centrality while avoiding
+                # near-duplicate utterances in the semantic packet.
+                member_features = norm_features[member_indices]
+                remaining = set()
+                for position in range(int(member_indices.numel())):
+                    example_index = int(member_indices[position])
+                    if example_index >= len(examples):
+                        continue
+                    text_a = (
+                        examples[example_index].text_a
+                        if _is_example
+                        else examples[example_index]
+                    )
+                    if self._is_valid_utterance(text_a):
+                        remaining.add(position)
+                selected = []
+                while remaining and len(selected) < self.topk_representatives:
+                    best_position = None
+                    best_score = None
+                    for position in sorted(remaining):
+                        relevance = float(cluster_sims[position])
+                        redundancy = 0.0
+                        if selected:
+                            redundancy = max(
+                                float(torch.sum(member_features[position] * member_features[chosen]))
+                                for chosen in selected
+                            )
+                        score = (
+                            float(mmr_relevance_weight) * relevance
+                            - (1.0 - float(mmr_relevance_weight)) * redundancy
+                        )
+                        if best_score is None or score > best_score:
+                            best_score = score
+                            best_position = position
+                    selected.append(best_position)
+                    remaining.remove(best_position)
+                rep_order = torch.tensor(selected, dtype=torch.long)
+            else:
+                raise ValueError(
+                    "selection_strategy must be either 'nearest' or 'mmr'."
+                )
 
             # 按相似度排序后过滤无效 utterance，取前 topk 个有效项
             def _pick_valid(order, topk):
@@ -135,6 +180,9 @@ class ClusterPacketBuilder:
 
             packet = {
                 "cluster_id": int(cluster_id),
+                "size": int(member_indices.numel()),
+                "mean_centroid_similarity": float(cluster_sims.mean().item()),
+                "dispersion": float((1.0 - cluster_sims).mean().item()),
                 "representative": rep_examples,
             }
 
@@ -145,9 +193,6 @@ class ClusterPacketBuilder:
 
 class ClusterRefiner:
     """应用在线/离线 LLM 决策并保持未知簇数量固定。"""
-
-    # Talk Moves 类别定义文件路径（相对于项目根目录）
-    TALK_MOVES_CLASSES_PATH = "data/talkmoves/talkmoves_classes.json"
 
     def __init__(self, args, known_label_list=None, epoch=None):
         """初始化簇修正器及其外部配置。
@@ -173,13 +218,19 @@ class ClusterRefiner:
         self._class_definitions = self._load_class_definitions()
 
     def _load_class_definitions(self):
-        """加载 Talk Moves 类别定义文件。"""
+        """Load definitions from the active dataset's ontology registry."""
         import os as _os
+        dataset = re.sub(
+            r"[^A-Za-z0-9_-]+", "", str(self.args.internal_dataset)
+        ).lower()
+        relative_path = _os.path.join(
+            "data", dataset, f"{dataset}_classes.json"
+        )
         # 尝试多种路径：项目根目录、data 目录、当前工作目录
         possible_paths = [
-            self.TALK_MOVES_CLASSES_PATH,
-            _os.path.join(_os.path.dirname(__file__), "..", "..", self.TALK_MOVES_CLASSES_PATH),
-            _os.path.join(_os.getcwd(), self.TALK_MOVES_CLASSES_PATH),
+            relative_path,
+            _os.path.join(_os.path.dirname(__file__), "..", relative_path),
+            _os.path.join(_os.getcwd(), relative_path),
         ]
         for path in possible_paths:
             if _os.path.exists(path):
@@ -197,11 +248,13 @@ class ClusterRefiner:
         if not self.known_label_list or not self._class_definitions:
             return []
         selected = []
-        for label in self.known_label_list[:3]:
+        for label in self.known_label_list:
             for cls_def in self._class_definitions:
                 if str(cls_def.get("id")) == str(label) or cls_def.get("name") == label:
                     selected.append({
+                        "id": cls_def.get("id", label),
                         "name": cls_def.get("name", ""),
+                        "description": cls_def.get("description", ""),
                         "examples": cls_def.get("examples", [])[:3],  # 示例每类取3个示例
                     })
                     break
@@ -770,7 +823,10 @@ class ClusterRefiner:
 
     def get_decisions(self, packets, packet_dump_path=None, packet_fingerprint=None):
         """根据配置获取在线或离线决策。"""
-        if not self.args.llm_enabled:
+        if not (
+            getattr(self.args, "llm_enabled", False)
+            or int(getattr(self.args, "sacr_enabled", 0))
+        ):
             return []
         if self.epoch == -1:
             return []
@@ -1222,3 +1278,356 @@ class ClusterRefiner:
             center = features[member_indices].mean(dim=0)
             centroids.append(F.normalize(center, dim=0))
         return torch.stack(centroids, dim=0)
+
+
+class LLMSemanticRefiner(ClusterRefiner):
+    """NILC-inspired DCS and hard-sample canonicalization beside SACR.
+
+    The class owns only LLM-facing packet, replay and validation logic.  It does
+    not mutate model parameters or the raw dataset; the manager decides whether a
+    validated semantic result is allowed to affect the current epoch.
+    """
+
+    @staticmethod
+    def _extract_json_payload(response_payload):
+        if isinstance(response_payload, (dict, list)):
+            if isinstance(response_payload, dict) and isinstance(
+                response_payload.get("choices"), list
+            ):
+                choices = response_payload["choices"]
+                if not choices:
+                    raise ValueError("LLM response contains an empty choices list.")
+                content = choices[0].get("message", {}).get("content")
+                if isinstance(content, list):
+                    content = "".join(
+                        item.get("text", "")
+                        for item in content
+                        if isinstance(item, dict) and item.get("type") == "text"
+                    )
+                if not isinstance(content, str):
+                    raise ValueError("LLM response message does not contain JSON text.")
+                text = content.strip()
+                if text.startswith("```"):
+                    lines = text.splitlines()
+                    if lines and lines[0].startswith("```"):
+                        lines = lines[1:]
+                    if lines and lines[-1].strip() == "```":
+                        lines = lines[:-1]
+                    text = "\n".join(lines)
+                return json.loads(text)
+            return response_payload
+        raise ValueError("LLM response is neither a JSON object nor a JSON array.")
+
+    def _semantic_fingerprint(self, task, payload):
+        canonical = json.dumps(
+            {"task": task, "payload": payload},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _read_semantic_artifact(self):
+        paths = []
+        if self.epoch is not None:
+            paths.append(
+                self.output_paths.llm_semantic_artifact_path(epoch=self.epoch)
+            )
+        paths.append(self.output_paths.llm_semantic_artifact_path())
+        for path in paths:
+            if not os.path.exists(path):
+                continue
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, dict):
+                raise ValueError("Semantic replay artifact must be a JSON object.")
+            return payload
+        return {}
+
+    def _write_semantic_artifact(self, update):
+        path = self.output_paths.llm_semantic_artifact_path(epoch=self.epoch)
+        payload = {}
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                existing = json.load(handle)
+            if isinstance(existing, dict):
+                payload.update(existing)
+        payload.update(
+            {
+                "dataset": self.args.internal_dataset,
+                "seed": int(self.args.seed),
+                "epoch": self.epoch,
+            }
+        )
+        payload.update(update)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        return path
+
+    def _request_json(self, task, system_prompt, user_payload):
+        fingerprint = self._semantic_fingerprint(task, user_payload)
+        if getattr(self.args, "llm_mode", "offline") == "offline":
+            artifact = self._read_semantic_artifact()
+            section = artifact.get(task)
+            if not isinstance(section, dict):
+                request_path = self._write_semantic_artifact(
+                    {
+                        task: {
+                            "fingerprint": fingerprint,
+                            "request": user_payload,
+                            "response": None,
+                        }
+                    }
+                )
+                raise FileNotFoundError(
+                    f"Semantic replay has no '{task}' section: "
+                    f"{self.output_paths.llm_semantic_artifact_path()}. "
+                    f"The current request was dumped to {request_path}."
+                )
+            stored_fingerprint = section.get("fingerprint")
+            if stored_fingerprint and stored_fingerprint != fingerprint:
+                raise ValueError(
+                    f"Semantic replay fingerprint mismatch for task '{task}'."
+                )
+            return section.get("response", section), fingerprint
+
+        api_url = self.resolve_api_url()
+        if not api_url:
+            raise ValueError(
+                "Online semantic refinement requires --llm_url or LLM_API_URL."
+            )
+        headers = {"Content-Type": "application/json"}
+        api_key = self.resolve_api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(self.parse_extra_headers())
+        request_body = {
+            "model": self.resolve_api_model(),
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": json.dumps(user_payload, ensure_ascii=False),
+                },
+            ],
+            "metadata": {
+                "task": task,
+                "fingerprint": fingerprint,
+                "dataset": self.args.internal_dataset,
+                "seed": int(self.args.seed),
+                "epoch": self.epoch,
+            },
+        }
+        request = urllib.request.Request(
+            api_url,
+            data=json.dumps(request_body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=int(self.args.llm_timeout)
+            ) as response:
+                raw_payload = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"LLM API HTTP error {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"LLM API request failed: {exc}") from exc
+        parsed = self._extract_json_payload(json.loads(raw_payload))
+        self._write_semantic_artifact(
+            {
+                task: {
+                    "fingerprint": fingerprint,
+                    "request": user_payload,
+                    "response": parsed,
+                }
+            }
+        )
+        return parsed, fingerprint
+
+    def known_summary_texts(self):
+        """Build one deterministic semantic description per known centroid row."""
+        definition_map = {}
+        for item in self._class_definitions:
+            definition_map[str(item.get("id"))] = item
+            definition_map[str(item.get("name"))] = item
+        summaries = []
+        for label in self.known_label_list:
+            item = definition_map.get(str(label), {})
+            name = item.get("name") or str(label)
+            description = item.get("description") or ""
+            examples = item.get("examples") or []
+            parts = [f"Known discourse function: {name}."]
+            if description:
+                parts.append(str(description).strip())
+            if examples:
+                parts.append("Examples: " + "; ".join(map(str, examples[:3])))
+            summaries.append(" ".join(parts))
+        return summaries
+
+    def summarize_unknown_clusters(self, unknown_packets):
+        """Return one validated LLM discourse-function summary per unknown row."""
+        if not unknown_packets:
+            return {}
+        system_prompt = (
+            "You are an expert in classroom discourse analysis. Infer a concise, "
+            "context-aware description of the primary and, when supported, secondary "
+            "discourse functions for every unknown cluster. "
+            "Do not force it into a known category and do not merge or renumber clusters. "
+            "Return JSON only as {\"summaries\":[{\"cluster_id\":int,"
+            "\"summary\":str}]}."
+        )
+        user_payload = {
+            "task": "dual_centroid_summaries",
+            "known_classes": self._get_known_class_info(),
+            "clusters": unknown_packets,
+        }
+        response, _ = self._request_json(
+            "dual_centroid_summaries", system_prompt, user_payload
+        )
+        items = response.get("summaries", []) if isinstance(response, dict) else []
+        expected = {int(packet["cluster_id"]) for packet in unknown_packets}
+        summaries = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cluster_id = item.get("cluster_id")
+            summary = item.get("summary")
+            if cluster_id in expected and isinstance(summary, str) and summary.strip():
+                summaries[int(cluster_id)] = summary.strip()
+        missing = sorted(expected - set(summaries))
+        if missing:
+            raise ValueError(f"LLM summaries are missing unknown clusters: {missing}")
+        return summaries
+
+    @staticmethod
+    def select_hard_unknown_samples(
+        assignments,
+        dataset_indices,
+        n_known,
+        samples_per_cluster=3,
+        branch_weight=0.25,
+    ):
+        """Select uncertain samples per predicted unknown cluster without thresholds."""
+        assignments = assignments.float().cpu()
+        dataset_indices = dataset_indices.long().cpu()
+        num_unknown = assignments.size(1) - int(n_known)
+        if num_unknown <= 0 or assignments.size(0) == 0:
+            return []
+        unknown_mass = assignments[:, n_known:].sum(dim=1)
+        conditional = assignments[:, n_known:] / unknown_mass.unsqueeze(1).clamp_min(1e-8)
+        if num_unknown > 1:
+            unknown_entropy = -torch.sum(
+                conditional * torch.log(conditional.clamp_min(1e-8)), dim=1
+            ) / float(np.log(num_unknown))
+        else:
+            unknown_entropy = torch.zeros_like(unknown_mass)
+        branch = torch.stack([1.0 - unknown_mass, unknown_mass], dim=1)
+        branch_entropy = -torch.sum(
+            branch * torch.log(branch.clamp_min(1e-8)), dim=1
+        ) / float(np.log(2.0))
+        score = unknown_mass * unknown_entropy + float(branch_weight) * branch_entropy
+        predicted = conditional.argmax(dim=1)
+        selected = []
+        for unknown_id in range(num_unknown):
+            members = torch.nonzero(predicted == unknown_id, as_tuple=False).squeeze(1)
+            if members.numel() == 0:
+                continue
+            order = members[torch.argsort(score[members], descending=True)]
+            for position in order[: max(0, int(samples_per_cluster))].tolist():
+                selected.append(
+                    {
+                        "position": int(position),
+                        "dataset_index": int(dataset_indices[position]),
+                        "home_cluster_id": int(n_known + unknown_id),
+                        "score": float(score[position]),
+                        "unknown_mass": float(unknown_mass[position]),
+                    }
+                )
+        return selected
+
+    def canonicalize_hard_samples(self, sample_packets):
+        """Ask the LLM to rewrite only selected hard samples into canonical form."""
+        if not sample_packets:
+            return []
+        system_prompt = (
+            "You are an expert in classroom discourse. Rewrite each current utterance "
+            "into a short canonical utterance that preserves speaker role, intent and "
+            "dialogue context. Do not invent facts. Choose the best candidate cluster "
+            "from the supplied home/neighbour summaries. Return JSON only as "
+            "{\"canonicalizations\":[{\"dataset_index\":int,"
+            "\"canonical_text\":str,\"chosen_cluster_id\":int}]} ."
+        )
+        user_payload = {
+            "task": "hard_sample_canonicalization",
+            "samples": sample_packets,
+        }
+        response, _ = self._request_json(
+            "hard_sample_canonicalization", system_prompt, user_payload
+        )
+        items = (
+            response.get("canonicalizations", [])
+            if isinstance(response, dict)
+            else []
+        )
+        allowed = {
+            int(sample["dataset_index"]): set(map(int, sample["candidate_cluster_ids"]))
+            for sample in sample_packets
+        }
+        validated = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            dataset_index = item.get("dataset_index")
+            canonical_text = item.get("canonical_text")
+            chosen_cluster_id = item.get("chosen_cluster_id")
+            if (
+                dataset_index in allowed
+                and dataset_index not in seen
+                and isinstance(canonical_text, str)
+                and canonical_text.strip()
+                and chosen_cluster_id in allowed[dataset_index]
+            ):
+                validated.append(
+                    {
+                        "dataset_index": int(dataset_index),
+                        "canonical_text": canonical_text.strip(),
+                        "chosen_cluster_id": int(chosen_cluster_id),
+                    }
+                )
+                seen.add(dataset_index)
+        return validated
+
+    @staticmethod
+    def hybrid_assignment_costs(
+        features,
+        centroids,
+        semantic_centroids=None,
+        cohesion_weight=0.0,
+        neighbour_weight=0.0,
+    ):
+        """Combine geometric, semantic-cohesion and semantic-neighbour costs."""
+        features = F.normalize(features.float(), dim=1)
+        centroids = F.normalize(centroids.to(features.device).float(), dim=1)
+        geometric = (2.0 - 2.0 * features @ centroids.T).clamp_min(0.0)
+        if semantic_centroids is None or (
+            float(cohesion_weight) == 0.0 and float(neighbour_weight) == 0.0
+        ):
+            return geometric
+        semantic = F.normalize(
+            semantic_centroids.to(features.device).float(), dim=1
+        )
+        if semantic.shape != centroids.shape:
+            raise ValueError("Semantic and geometric centroid tables must share shape.")
+        cohesion = (1.0 - features @ semantic.T).clamp_min(0.0)
+        semantic_similarity = semantic @ semantic.T
+        semantic_similarity.fill_diagonal_(-float("inf"))
+        neighbour = semantic_similarity.argmax(dim=1)
+        neighbour_cost = (1.0 - features @ semantic[neighbour].T).clamp_min(0.0)
+        return (
+            geometric
+            + float(cohesion_weight) * cohesion
+            + float(neighbour_weight) * neighbour_cost
+        )

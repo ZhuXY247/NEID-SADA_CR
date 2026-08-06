@@ -3,7 +3,9 @@
 该模块负责串联三阶段训练流程，并处理分布式初始化、缓存加载与最终评估。
 """
 
+import copy
 import gc
+import json
 import os
 import sys
 
@@ -20,11 +22,9 @@ from utils.parallel import (
     barrier,
     cleanup_distributed,
     get_model_backbone,
-    get_wrapped_state_dict,
     init_distributed_mode,
     is_main_process,
     load_wrapped_model,
-    save_wrapped_backbone,
     save_wrapped_model,
     unwrap_parallel_model,
 )
@@ -55,6 +55,67 @@ class _TeeStream:
         return False
 
 
+def _resolve_stage3_eval_bundle(args):
+    """Resolve and validate the read-only source for eval-only execution."""
+    configured = str(getattr(args, "stage3_eval_model_dir", "")).strip()
+    bundle_dir = configured or OutputPaths(args).final_model_dir()
+    bundle_dir = os.path.abspath(bundle_dir)
+    required = (
+        bundle_dir,
+        os.path.join(bundle_dir, "backbone"),
+        os.path.join(bundle_dir, "stage3_components.pt"),
+        os.path.join(bundle_dir, "inference_config.json"),
+        os.path.join(bundle_dir, "tokenizer_config.json"),
+    )
+    missing = [path for path in required if not os.path.exists(path)]
+    if missing:
+        raise FileNotFoundError(
+            "Stage-3 eval-only bundle is incomplete; missing: "
+            + ", ".join(missing)
+        )
+    return bundle_dir
+
+
+def _hydrate_eval_args_from_training_config(args):
+    """Restore the bundle's training identity before building data/results."""
+    bundle_dir = _resolve_stage3_eval_bundle(args)
+    run_config_path = os.path.join(
+        os.path.dirname(bundle_dir), "run_config.json"
+    )
+    if not os.path.isfile(run_config_path):
+        # Compatibility checks in from_inference_bundle still protect label and
+        # architecture identity for older/moved bundles without this sidecar.
+        args.stage3_eval_model_dir = bundle_dir
+        return bundle_dir, None
+
+    with open(run_config_path, "r", encoding="utf-8") as handle:
+        run_config = json.load(handle)
+    training_config = run_config.get("training_config")
+    if not isinstance(training_config, dict):
+        raise ValueError(
+            f"Invalid training_config in Stage-3 run config: {run_config_path}"
+        )
+
+    runtime_fields = {
+        "stage3_eval_only": args.stage3_eval_only,
+        "stage3_eval_model_dir": bundle_dir,
+        "log_dir": args.log_dir,
+        "model_dir": args.model_dir,
+        "visualization_dir": args.visualization_dir,
+        "results_dir": args.results_dir,
+        "cache_dir": args.cache_dir,
+        "gpu_ids": args.gpu_ids,
+        "local_rank": args.local_rank,
+        "distributed": args.distributed,
+    }
+    for name, value in training_config.items():
+        if hasattr(args, name):
+            setattr(args, name, value)
+    for name, value in runtime_fields.items():
+        setattr(args, name, value)
+    return bundle_dir, run_config_path
+
+
 def _configure_rank0_logging(args):
     """在 DDP 初始化前为全局 rank 0 建立统一日志。"""
     if int(os.environ.get("RANK", "0")) != 0:
@@ -62,15 +123,34 @@ def _configure_rank0_logging(args):
 
     output_paths = OutputPaths(args)
     output_paths.prepare_base_dirs()
-    log_path = output_paths.log_file_path()
+    eval_only = bool(int(getattr(args, "stage3_eval_only", 0)))
+    bundle_dir = _resolve_stage3_eval_bundle(args) if eval_only else None
+    log_path = (
+        output_paths.evaluation_log_file_path()
+        if eval_only
+        else output_paths.log_file_path()
+    )
     log_file = open(log_path, "w", encoding="utf-8", buffering=1)
     sys.stdout = _TeeStream(sys.stdout, log_file)
     sys.stderr = _TeeStream(sys.stderr, log_file)
-    config_path = output_paths.write_run_config()
+    config_path = (
+        output_paths.write_evaluation_run_config(bundle_dir)
+        if eval_only
+        else output_paths.write_run_config()
+    )
     print(f"[Output] Log: {log_path}")
     print(f"[Output] Models: {output_paths.model_dir()}")
     print(f"[Output] Visualizations: {output_paths.visualization_dir()}")
     print(f"[Output] Run config: {config_path}")
+    if eval_only:
+        print(f"[Output] Evaluation source bundle: {bundle_dir}")
+        run_config_path = os.path.join(
+            os.path.dirname(bundle_dir), "run_config.json"
+        )
+        print(
+            "[Output] Training identity source: "
+            f"{run_config_path if os.path.isfile(run_config_path) else 'bundle metadata'}"
+        )
     return log_file
 
 
@@ -93,6 +173,9 @@ def _run_stage1_pretraining(args, data):
         manager_p = InternalPretrainModelManager(args, data)
         print(f"Loading cached internal pretrain model from: {internal_pretrain}")
         load_wrapped_model(manager_p.model, internal_pretrain)
+        manager_p.eval(args, data)
+        if is_main_process():
+            print(f"[Step 1 preflight] {manager_p.last_eval_metrics}")
         return manager_p.model
 
     external_model = None
@@ -137,149 +220,127 @@ def _run_stage1_pretraining(args, data):
     barrier()
     # 所有进程重新从磁盘加载，确保权重完全一致。
     load_wrapped_model(manager_p.model, internal_pretrain)
+    manager_p.eval(args, data)
+    if is_main_process():
+        print(f"[Step 1 preflight] {manager_p.last_eval_metrics}")
 
     print('Internal Pre-training finished!')
     return manager_p.model
 
 
 def _run_stage2_distillation(args, data, final_pretrained_model):
-    """执行阶段二教师到学生的蒸馏流程。"""
+    """Generate views from the frozen, shared Step-1.5 representation."""
     if final_pretrained_model is None:
-        raise ValueError("Final pretrained model is required for stage 2.")
+        raise ValueError("The Step-1.5 teacher is required for Stage 2.")
+    if args.view_strategy != "SADA":
+        print(f"Strategy is '{args.view_strategy}', skipping Step 2.")
+        return None
 
     output_paths = OutputPaths(args)
     student_checkpoint = output_paths.student_checkpoint_path()
-    manager_d = NoiseManager(args, data)
-    if args.view_strategy == "SADA":
-        print('\nLoading Teacher model backbone...')
-        pretrained_final = get_model_backbone(final_pretrained_model).state_dict()
-        get_model_backbone(manager_d.teacher_model).load_state_dict(pretrained_final, strict=True)
-
-        final_model_dict = get_wrapped_state_dict(final_pretrained_model)
-
-        if 'classifier.weight' in final_model_dict:
-            print("Loading classifier...")
-            ckpt_weight = final_model_dict['classifier.weight']
-            ckpt_bias = final_model_dict.get('classifier.bias', None)
-            model_classifier = unwrap_parallel_model(manager_d.teacher_model).classifier
-
-            # 教师模型分类头维度 == n_known_cls，Stage1 checkpoint 也是 n_known_cls 行，
-            # 形状完全匹配，直接整体加载即可，无需按标签名逐行对齐。
-            if model_classifier.weight.shape == ckpt_weight.shape:
-                with torch.no_grad():
-                    model_classifier.weight.copy_(ckpt_weight)
-                    if ckpt_bias is not None and model_classifier.bias is not None:
-                        model_classifier.bias.copy_(ckpt_bias)
-                print(f"Teacher Classifier Head: all {ckpt_weight.shape[0]} known classes loaded successfully.")
-            else:
-                # 形状不符时按相同标签顺序复制可对齐的行（兜底）
-                print(f"[Warning] Classifier shape mismatch "
-                      f"(model={model_classifier.weight.shape}, ckpt={ckpt_weight.shape}), "
-                      f"falling back to aligned-row loading.")
-                src_label_list = data.known_label_list
-                loaded_count = 0
-                with torch.no_grad():
-                    for src_idx in range(len(src_label_list)):
-                        if src_idx < ckpt_weight.shape[0] and src_idx < model_classifier.weight.shape[0]:
-                            if model_classifier.weight.shape[1] == ckpt_weight.shape[1]:
-                                model_classifier.weight[src_idx] = ckpt_weight[src_idx]
-                                if ckpt_bias is not None and model_classifier.bias is not None:
-                                    model_classifier.bias[src_idx] = ckpt_bias[src_idx]
-                                loaded_count += 1
-                print(f"Teacher Classifier Head: {loaded_count}/{len(src_label_list)} known classes loaded.")
-        else:
-            print("[Warning] No classifier found in checkpoint. Using random initialization for Head.")
-
-        if os.path.exists(student_checkpoint):
-            print(f"\n[Step 2] Found cached Student Model at: {student_checkpoint}")
-            state_dict = torch.load(student_checkpoint, map_location="cpu")
-            unwrap_parallel_model(manager_d.student_model).load_state_dict(state_dict)
-        else:
-            print('\n[Step 2] Distillation begin...')
-            manager_d.Mask_BERT_with_ratio(args, data)
-            print('\n[Step 2] Distillation finish...')
-
-            print(f"Saving Step 2 Student Model to: {student_checkpoint}")
-            if is_main_process():
-                torch.save(get_wrapped_state_dict(manager_d.student_model), student_checkpoint)
-            barrier()
-            # 所有进程统一从磁盘加载，确保多卡权重一致且 map_location 安全。
-            state_dict = torch.load(student_checkpoint, map_location="cpu")
-            unwrap_parallel_model(manager_d.student_model).load_state_dict(state_dict)
+    manager_d = NoiseManager(args, data, final_pretrained_model)
+    if os.path.exists(student_checkpoint):
+        print(f"\n[Step 2] Found cached Student Model at: {student_checkpoint}")
+        checkpoint_payload = torch.load(student_checkpoint, map_location="cpu")
+        if (
+            isinstance(checkpoint_payload, dict)
+            and "model_state" in checkpoint_payload
+            and checkpoint_payload.get("schema")
+            != manager_d.CHECKPOINT_SCHEMA
+        ):
+                raise RuntimeError(
+                    "Cached Step-2 Student schema does not match the active "
+                    "stratified K-fold/final-refit lifecycle."
+                )
+        state_dict = (
+            checkpoint_payload["model_state"]
+            if isinstance(checkpoint_payload, dict)
+            and "model_state" in checkpoint_payload
+            else checkpoint_payload
+        )
+        if isinstance(checkpoint_payload, dict):
+            manager_d.training_summary = checkpoint_payload.get(
+                "training_summary"
+            )
+        unwrap_parallel_model(manager_d.student_model).load_state_dict(state_dict)
     else:
-        print(f"Strategy is '{args.view_strategy}', skipping Step 2.")
+        print('\n[Step 2] Distillation begin...')
+        manager_d.train_noise_ranker(args, data)
+        print('\n[Step 2] Distillation finish...')
 
-    if args.view_strategy == "SADA":
-        return manager_d.student_model
-    return None
+        print(f"Saving Step 2 Student Model to: {student_checkpoint}")
+        if is_main_process():
+            torch.save(manager_d.checkpoint_payload(), student_checkpoint)
+        barrier()
+        # 所有进程统一从磁盘加载，确保多卡权重一致且 map_location 安全。
+        checkpoint_payload = torch.load(student_checkpoint, map_location="cpu")
+        state_dict = checkpoint_payload.get("model_state", checkpoint_payload)
+        unwrap_parallel_model(manager_d.student_model).load_state_dict(state_dict)
+
+    manager_d.validate_student_model(data, args)
+    sada_token_masks = manager_d.cache_stage3_token_masks(data, args)
+    _release_wrapped_model_from_gpu(manager_d.student_model)
+    return sada_token_masks
 
 
-def _run_stage15_representation_warmup(args, data, final_pretrained_model):
-    """执行阶段一点五：用半监督数据热身表示空间。"""
-    enabled = int(getattr(args, "repr_warmup_enabled", 0))
-    epochs = int(getattr(args, "repr_warmup_epochs", 0))
-    if not enabled or epochs <= 0:
-        print("\n[Step 1.5] Representation warm-up skipped.")
-        return final_pretrained_model
-
+def _run_stage15_representation_warmup(args, data, stage1_model):
+    """Run mandatory Step 1.5 and return its one shared representation."""
+    if stage1_model is None:
+        raise ValueError("Step 1.5 requires the Step-1 model.")
     manager = RepresentationWarmupManager(args, data)
-    output_paths = OutputPaths(args)
-    ckpt_path = output_paths.representation_warmup_checkpoint_path()
-    force_rerun = int(getattr(args, "repr_warmup_force_rerun", 0))
-    if force_rerun:
-        stale_checkpoints = (ckpt_path, output_paths.student_checkpoint_path())
-        if is_main_process():
-            for stale_path in stale_checkpoints:
-                if os.path.exists(stale_path):
-                    print(f"\n[Step 1.5] Force rerun enabled. Removing downstream cache: {stale_path}")
-                    os.remove(stale_path)
-        barrier()
-
-    if os.path.exists(ckpt_path):
-        print(f"\n[Step 1.5] Loading cached representation warm-up model from: {ckpt_path}")
-        load_wrapped_model(manager.model, ckpt_path)
-        _release_wrapped_model_from_gpu(final_pretrained_model)
+    checkpoint_path = OutputPaths(args).representation_warmup_checkpoint_path()
+    if os.path.exists(checkpoint_path):
+        print(
+            "\n[Step 1.5] Loading shared representation model from: "
+            f"{checkpoint_path}"
+        )
+        load_wrapped_model(manager.model, checkpoint_path)
     else:
-        print("\n[Step 1.5] Representation warm-up begin...")
-        manager.load_pretrained_model(final_pretrained_model)
-        _release_wrapped_model_from_gpu(final_pretrained_model)
+        print("\n[Step 1.5] Shared representation warm-up begin...")
+        manager.load_pretrained_model(stage1_model)
         manager.train(args, data)
-        print("[Step 1.5] Representation warm-up finished.")
-
-        print(f"Saving representation warm-up model to: {ckpt_path}")
         if is_main_process():
-            save_wrapped_model(unwrap_parallel_model(manager.model), ckpt_path)
+            save_wrapped_model(
+                unwrap_parallel_model(manager.model), checkpoint_path
+            )
         barrier()
-        load_wrapped_model(manager.model, ckpt_path)
-
+        load_wrapped_model(manager.model, checkpoint_path)
+        print("[Step 1.5] Shared representation warm-up finished.")
+    _release_wrapped_model_from_gpu(stage1_model)
     return manager.model
 
 
-def _run_stage3_training_eval(args, data, final_pretrained_model, student_model, sada_manager_cls):
+def _run_stage3_training_eval(
+    args,
+    data,
+    final_pretrained_model,
+    sada_token_masks,
+    sada_manager_cls,
+):
     """执行阶段三训练、保存与评估流程。"""
-    manager_sada = sada_manager_cls(args, data, final_pretrained_model, student_model=student_model)
+    manager_sada = sada_manager_cls(
+        args,
+        data,
+        final_pretrained_model,
+        sada_token_masks=sada_token_masks,
+    )
+    _release_wrapped_model_from_gpu(final_pretrained_model)
 
     print('\n[Step 3] SADA Training begin...')
     manager_sada.train(args, data)
     print('[Step 3] Finished.')
 
-    # 保存训练过程中的最佳评估结果到 CSV。
-    if manager_sada.best_eval_results is not None:
-        manager_sada.test_results = manager_sada.best_eval_results
-        manager_sada.save_results(args)
-        print(f"\n[Best eval results saved] {manager_sada.best_eval_results}")
-
-    # 最终评估仅打印输出，不重复写 CSV。
+    # train() 每轮 test 只输出诊断曲线；此处在最后一个健康完成状态上正式记录一次。
     print('\n Final Evaluation begin...')
-    manager_sada.evaluation(args, data, save_results=False)
+    manager_sada.evaluation(args, data, save_results=True)
     barrier()
 
-    # 保存最终模型。
+    # 保存最后一个健康完成轮次，测试标签不参与 checkpoint 选择。
     print('\n Saving Final Model...')
     final_model_dir = OutputPaths(args).final_model_dir()
     try:
         if is_main_process():
-            save_wrapped_backbone(manager_sada.model, final_model_dir)
+            manager_sada.save_inference_bundle(args, data, final_model_dir)
         barrier()
         print(f"\n Final model saved to {final_model_dir}")
     except Exception as e:
@@ -290,17 +351,171 @@ def _run_stage3_training_eval(args, data, final_pretrained_model, student_model,
     barrier()
 
 
+def _run_stage3_eval_only(args, data, sada_manager_cls, bundle_dir):
+    """Load the persisted Stage-3 state and evaluate without training."""
+    print("\n[Step 3 eval-only] Loading completed inference bundle...")
+    manager_sada = sada_manager_cls.from_inference_bundle(
+        args, data, bundle_dir
+    )
+    print(f"[Step 3 eval-only] Loaded: {bundle_dir}")
+    print("[Step 3 eval-only] No optimizer or training loop was constructed.")
+    results = manager_sada.evaluation(args, data, save_results=True)
+    barrier()
+    if is_main_process():
+        print("[Step 3 eval-only] Finished.")
+    return results
+
+
 def run_pipeline(sada_manager_cls):
     """串联整个项目的训练与评估流水线。"""
     parser = init_model()
     args = parser.parse_args()
+    if int(getattr(args, "stage3_eval_only", 0)):
+        _hydrate_eval_args_from_training_config(args)
     if not 0.0 < args.known_cls_ratio <= 1.0:
         parser.error("--known_cls_ratio must be in (0, 1].")
     if not 0.0 < args.labeled_ratio <= 1.0:
         parser.error("--labeled_ratio must be in (0, 1].")
     if not 0.0 <= args.noise_ratio <= 1.0:
         parser.error("--noise_ratio must be in [0, 1].")
-
+    if args.view_strategy == "SADA" and args.sada_mask_cv_folds < 2:
+        parser.error("--sada_mask_cv_folds must be at least 2 for SADA.")
+    bounded_unit_args = (
+        "known_proto_weight",
+        "centroid_ema",
+        "known_centroid_ema",
+        "known_centroid_labeled_anchor_weight",
+        "stage3_labeled_batch_ratio",
+        "novelty_known_quantile",
+        "novelty_anchor_weight",
+        "capacity_branch_min_anchor_ratio",
+        "capacity_row_severe_anchor_ratio",
+        "capacity_row_joint_anchor_ratio",
+        "capacity_anchor_min_soft_share",
+        "capacity_anchor_min_branch_fraction",
+        "init_seed_momentum",
+        "context_dropout_prob",
+        "random_mask_ratio",
+        "random_replace_ratio",
+        "random_swap_ratio",
+        "grouping_min_novelty",
+        "grouping_assignment_overlap_weight",
+        "grouping_semantic_overlap_weight",
+        "grouping_merge_threshold",
+        "grouping_min_relative_margin",
+        "grouping_semantic_confirm_threshold",
+        "semantic_pair_min_novelty",
+        "semantic_pair_min_assignment_similarity",
+    )
+    for name in bounded_unit_args:
+        value = float(getattr(args, name))
+        if not 0.0 <= value <= 1.0:
+            parser.error(f"--{name} must be in [0, 1].")
+    positive_args = (
+        "student_temp",
+        "assignment_temperature",
+        "novelty_gate_temperature",
+        "novelty_min_robust_scale",
+        "repr_warmup_temp",
+        "view_positive_temperature",
+        "semantic_multi_positive_temperature",
+        "lr_repr_warmup",
+        "lr_distill",
+        "train_batch_size",
+        "distillation_batch_size",
+        "eval_batch_size",
+    )
+    for name in positive_args:
+        if float(getattr(args, name)) <= 0:
+            parser.error(f"--{name} must be positive.")
+    if args.view_strategy == "SADA" and args.noise_ratio <= 0:
+        parser.error("SADA requires --noise_ratio > 0.")
+    if not 0.0 < args.stage3_labeled_batch_ratio < 1.0:
+        parser.error("--stage3_labeled_batch_ratio must be in (0, 1).")
+    if args.novelty_known_quantile <= 0.0:
+        parser.error("--novelty_known_quantile must be in (0, 1].")
+    if args.centroid_ema >= 1.0:
+        parser.error("--centroid_ema must be in [0, 1).")
+    if args.known_centroid_ema >= 1.0:
+        parser.error("--known_centroid_ema must be in [0, 1).")
+    if args.known_centroid_labeled_anchor_weight <= 0.0:
+        parser.error(
+            "--known_centroid_labeled_anchor_weight must be in (0, 1]."
+        )
+    if not -1.0 <= args.semantic_pair_min_feature_similarity <= 1.0:
+        parser.error(
+            "--semantic_pair_min_feature_similarity must be in [-1, 1]."
+        )
+    if args.capacity_row_severe_anchor_ratio > args.capacity_row_joint_anchor_ratio:
+        parser.error(
+            "--capacity_row_severe_anchor_ratio must not exceed "
+            "--capacity_row_joint_anchor_ratio."
+        )
+    nonnegative_args = (
+        "known_proto_warmup_epochs",
+        "augmentation_weight",
+        "view_positive_weight",
+        "semantic_multi_positive_weight",
+        "routing_assignment_loss_weight",
+        "unknown_group_assignment_loss_weight",
+        "within_group_micro_loss_weight",
+        "repr_warmup_discovery_weight",
+        "repr_warmup_sup_weight",
+        "repr_warmup_ce_weight",
+        "distillation_rank_margin",
+        "stage3_freeze_backbone_epochs",
+        "unknown_reseed_distortion_cap",
+        "unknown_prototype_count",
+        "grouping_min_common_mass",
+        "grouping_semantic_min_common_mass",
+        "grouping_warmup_epochs",
+        "grouping_freeze_epoch",
+        "init_micro_cluster_count",
+    )
+    for name in nonnegative_args:
+        if float(getattr(args, name)) < 0:
+            parser.error(f"--{name} must be non-negative.")
+    if args.unknown_k_mode == "fixed" and args.unknown_prototype_count <= 0:
+        parser.error(
+            "--unknown_prototype_count must be positive when "
+            "--unknown_k_mode=fixed; zero never uses oracle unknown K."
+        )
+    if (
+        args.routing_assignment_loss_weight
+        + args.unknown_group_assignment_loss_weight
+        + args.within_group_micro_loss_weight
+        <= 0.0
+    ):
+        parser.error(
+            "At least one hierarchical assignment loss weight must be positive."
+        )
+    positive_integer_args = (
+        "distillation_patience",
+        "num_distillate_epochs",
+        "sada_mask_cv_folds",
+        "student_num_heads",
+        "student_num_layers",
+        "capacity_patience",
+        "capacity_recovery_confirm_epochs",
+        "repr_warmup_epochs",
+        "repr_warmup_schedule_epochs",
+        "internal_pretrain_patience",
+        "init_overcluster_factor",
+        "grouping_preference_patience",
+        "grouping_stability_patience",
+        "semantic_pair_refresh_epochs",
+        "semantic_pair_neighbor_k",
+        "semantic_pair_neighbor_chunk_size",
+        "semantic_pair_max_samples",
+    )
+    for name in positive_integer_args:
+        if int(getattr(args, name)) <= 0:
+            parser.error(f"--{name} must be a positive integer.")
+    if args.repr_warmup_schedule_epochs < args.repr_warmup_epochs:
+        parser.error(
+            "--repr_warmup_schedule_epochs must be greater than or equal to "
+            "--repr_warmup_epochs."
+        )
     # 仅在非 torchrun 场景设置 CUDA_VISIBLE_DEVICES。
     # DDP（torchrun）会通过 LOCAL_RANK/WORLD_SIZE 管理设备映射；
     # 子进程内再次改写 CUDA_VISIBLE_DEVICES 可能导致 local_rank 映射异常，
@@ -319,16 +534,49 @@ def run_pipeline(sada_manager_cls):
             args.device = torch.device(f"cuda:{args.local_rank}")
         else:
             args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if int(getattr(args, "stage3_eval_only", 0)):
+            bundle_dir = _resolve_stage3_eval_bundle(args)
+            # Use the exact tokenizer path restored from run_config. Older
+            # Transformers releases require config.json beside tokenizer files,
+            # while Stage-3 bundles keep the model config under backbone/.
+            data_args = copy.copy(args)
+            data = Data(data_args)
+            args.label2id = {
+                label: i for i, label in enumerate(data.all_label_list)
+            }
+            args.id2label = {
+                i: label for i, label in enumerate(data.all_label_list)
+            }
+            print(args)
+            _run_stage3_eval_only(
+                args, data, sada_manager_cls, bundle_dir
+            )
+            print("\n Evaluation Finished! No training stage was executed.")
+            cleanup_distributed()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+
         data = Data(args)
         args.label2id = {label: i for i, label in enumerate(data.all_label_list)}
         args.id2label = {i: label for i, label in enumerate(data.all_label_list)}
 
         print(args)
 
-        final_pretrained_model = _run_stage1_pretraining(args, data)
-        final_pretrained_model = _run_stage15_representation_warmup(args, data, final_pretrained_model)
-        student_model = _run_stage2_distillation(args, data, final_pretrained_model)
-        _run_stage3_training_eval(args, data, final_pretrained_model, student_model, sada_manager_cls)
+        stage1_model = _run_stage1_pretraining(args, data)
+        final_pretrained_model = _run_stage15_representation_warmup(
+            args, data, stage1_model
+        )
+        sada_token_masks = _run_stage2_distillation(
+            args, data, final_pretrained_model
+        )
+        _run_stage3_training_eval(
+            args,
+            data,
+            final_pretrained_model,
+            sada_token_masks,
+            sada_manager_cls,
+        )
 
         print("\n All Finished!")
         # numba/LLVM JIT 的析构在 torchrun 多进程退出时会触发 SIGSEGV（numba#3749）。

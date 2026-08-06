@@ -141,13 +141,20 @@ def get_wrapped_state_dict(model):
     return unwrap_parallel_model(model).state_dict()
 
 
-def wrap_model(model, device, distributed=False):
+def wrap_model(
+    model,
+    device,
+    distributed=False,
+    find_unused_parameters=True,
+):
     """按运行模式包装模型为并行版本。"""
     if distributed:
         return DistributedDataParallel(model,
                                        device_ids=[device.index],
                                        output_device=device.index,
-                                       find_unused_parameters=True)
+                                       find_unused_parameters=bool(
+                                           find_unused_parameters
+                                       ))
     if torch.cuda.is_available() and torch.cuda.device_count() > 1:
         return nn.DataParallel(model)
     return model

@@ -53,7 +53,7 @@ def _stratified_indices(labels, max_samples, seed):
 
 
 def log_geometry_summary(args, features, labels, groups, num_labels, tag):
-    """Log the geometry metrics used to judge representation warm-up."""
+    """Log representation geometry without using it as a training label."""
     sample_indices = _stratified_indices(
         labels,
         int(getattr(args, "feature_diag_max_samples", 8000)),
@@ -83,6 +83,16 @@ def log_geometry_summary(args, features, labels, groups, num_labels, tag):
     same_group = groups[neighbor_indices] == groups[:, None]
     known_mask = groups == 0
     unknown_mask = groups == 1
+    class_knn = {
+        int(label): float(same_label[labels == label].mean())
+        for label in np.unique(labels)
+    }
+    known_class_knn = [
+        class_knn[int(label)] for label in np.unique(labels[known_mask])
+    ]
+    unknown_class_knn = [
+        class_knn[int(label)] for label in np.unique(labels[unknown_mask])
+    ]
 
     class_ids = sorted(np.unique(labels).tolist())
     centers = np.stack(
@@ -112,9 +122,16 @@ def log_geometry_summary(args, features, labels, groups, num_labels, tag):
         f"knn={same_label.mean():.4f} "
         f"known_knn={same_label[known_mask].mean() if known_mask.any() else 0.0:.4f} "
         f"unknown_knn={same_label[unknown_mask].mean() if unknown_mask.any() else 0.0:.4f} "
+        f"known_knn_macro={np.mean(known_class_knn) if known_class_knn else 0.0:.4f} "
+        f"unknown_knn_macro={np.mean(unknown_class_knn) if unknown_class_knn else 0.0:.4f} "
+        f"unknown_knn_min={min(unknown_class_knn) if unknown_class_knn else 0.0:.4f} "
         f"group_purity={same_group.mean():.4f} "
         f"known_margin={margin[known_mask].mean() if known_mask.any() else 0.0:.4f} "
         f"unknown_margin={margin[unknown_mask].mean() if unknown_mask.any() else 0.0:.4f} "
         f"oracle_ACC={scores['ACC']:.2f} oracle_ARI={scores['ARI']:.2f} "
         f"oracle_NMI={scores['NMI']:.2f}"
+    )
+    print(
+        f"[geometry_classes:{tag}] "
+        f"class_knn={{{', '.join(f'{label}: {value:.4f}' for label, value in sorted(class_knn.items()))}}}"
     )

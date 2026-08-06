@@ -1,0 +1,1680 @@
+===== PAGE 1 =====
+NILC: Discovering New Intents with LLM-assisted Clustering
+Technical Report
+Hongtao Wang
+Hong Kong Baptist University
+Hong Kong SAR, China
+cshtwang@comp.hkbu.edu.hk
+Renchi Yang∗
+Hong Kong Baptist University
+Hong Kong SAR, China
+renchi@hkbu.edu.hk
+Wenqing Lin
+JD.com
+China
+linwenqing.8@jd.com
+Abstract
+New intent discovery(NID) seeks to recognize both new and known
+intents from unlabeled user utterances, which finds prevalent use
+in practical dialogue systems. Existing works towards NID mainly
+adopt a cascaded architecture, wherein the first stage focuses on en-
+coding the utterances into informative text embeddings beforehand,
+while the latter is to group similar embeddings into clusters (i.e.,
+intents), typically by 𝐾-Means. However, such a cascaded pipeline
+fails to leverage the feedback from both steps for mutual refinement,
+and, meanwhile, the embedding-only clustering overlooks nuanced
+textual semantics, leading to suboptimal performance.
+To bridge this gap, this paper proposesNILC, a novel clustering
+framework specially catered for effective NID. Particularly,NILC
+follows an iterative workflow, in which clustering assignments are
+judiciously updated by carefully refining cluster centroids and text
+embeddings of uncertain utterances with the aid oflarge language
+models(LLMs). Specifically,NILCfirst taps into LLMs to create
+additionalsemantic centroidsfor clusters, thereby enriching the
+contextual semantics of the Euclidean centroids of embeddings.
+Moreover, LLMs are then harnessed to augment hard samples (am-
+biguous or terse utterances) identified from clusters via rewriting
+for subsequent cluster correction. Further, we inject supervision
+signals through non-trivial techniquesseedingandsoft must links
+for more accurate NID in the semi-supervised setting. Extensive
+experiments comparingNILCagainst multiple recent baselines un-
+der both unsupervised and semi-supervised settings showcase that
+NILCcan achieve significant performance improvements over six
+benchmark datasets of diverse domains consistently.
+CCS Concepts
+•Computing methodologies → Information extraction;•Infor-
+mation systems→Query intent;Clustering and classification.
+Keywords
+intent discovery, clustering, large language models
+∗Corresponding Author
+Permission to make digital or hard copies of all or part of this work for personal or
+classroom use is granted without fee provided that copies are not made or distributed
+for profit or commercial advantage and that copies bear this notice and the full citation
+on the first page. Copyrights for components of this work owned by others than ACM
+must be honored. Abstracting with credit is permitted. To copy otherwise, or republish,
+to post on servers or to redistribute to lists, requires prior specific permission and/or a
+fee. Request permissions from permissions@acm.org.
+Conference’17, Washington, DC, USA
+©2018 ACM.
+ACM ISBN 978-1-4503-XXXX-X/18/06
+https://doi.org/XXXXXXX.XXXXXXX
+ACM Reference Format:
+Hongtao Wang, Renchi Yang, and Wenqing Lin. 2018.NILC: Discovering
+New Intents with LLM-assisted Clustering: Technical Report. In.ACM,
+New York, NY, USA, 13 pages. https://doi.org/XXXXXXX.XXXXXXX
+1 Introduction
+New Intent Discovery(NID) [ 23] aims to identify and group user
+utterances from conversational systems into both known and pre-
+viously unseen intents (goals) in an open-world context, which out-
+puts new intent labels or heuristics for faster annotations thereafter
+and automates the expensive manual annotation of tremendous
+data. This task serves as building blocks to underpin a variety of ap-
+plications, such as enhancing task-oriented dialogue systems (e.g.,
+chatbots) [7] in e-commerce or other platforms [9, 10, 27], refining
+search results through better query understanding [37], and elevat-
+ing personalized services [15, 16] with better user modeling. The
+ability to dynamically discover and adapt to new intents is essen-
+tial to ensure the effectiveness of these systems in an open-world
+environment where user needs are constantly evolving.
+Existing solutions towards NID tasks can be broadly divided
+into two categories:embedding-based methodsandLLM-driven ap-
+proaches. Embedding-based methods typically follow a cascaded
+pipeline. They first encode all the utterances into a semantic space
+(i.e., text embeddings), followed by applying standard clustering al-
+gorithms like 𝐾-Means to group utterances into intent clusters [1, 5,
+43]. Most of them focus on pretraining or fine-tuning a text encoder,
+usually small language models, on available utterance corpora with
+limited or even without annotations, and thus, often struggle to
+capture the nuanced semantics hidden in utterances, particularly
+when dealing with technical or ambiguous utterances. Moreover,
+while this modular methodology enjoys merits in simplicity and
+flexibility, it fails to leverage the results from two independent steps
+to optimize each other.
+With the advent oflarge language models(LLMs), a promising
+way is to capitalize on the massive knowledge and superb compre-
+hension ability of LLMs for NID, motivating a series of LLM-based
+methods [6, 19, 28, 35]. However, as revealed in [8, 19], the use of
+text embeddings generated from LLMs in the cascaded pipeline for
+NID is not only computationally and financially expensive due to
+the sheer volume of utterance data in practice, but also suffers from
+poor performance caused by semantic drift as LLMs are trained on
+general-purpose corpora. A recent work [28] directly employs LLMs
+as classifiers to predict the intent categories of utterances, which of-
+ten demands expensive fine-tuning for domain-specific understand-
+ing and appropriate granularity, and requires sophisticated prompt-
+ing engineering with carefully curated examples to attain valid,
+stable, and decent results. Very recently, several attempts [9, 18, 45]
+1
+arXiv:2511.05913v1  [cs.CL]  8 Nov 2025
+
+===== PAGE 2 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+have been made towards combining the embedding-based and LLM-
+driven methodologies. Unfortunately, these efforts are limited by
+the static use of LLMs, primarily for embedding alignment, and the
+risk of inherited bias often outweighs the moderate performance
+gains. In particular, most of the extant LLM-aided solutions are
+even inferior to the state-of-the-art embedding-based methods [42],
+as evidenced by our experiments.
+In a nutshell, existing NID works are still suboptimal due to the
+problematic cascaded workflows, semantic ambiguity pervaded in
+user utterances, improper and ineffective use of LLMs. This leads to
+a critical research question: can we devise a comprehensive frame-
+work that integrates embedding-based approaches with LLMs to
+overcome the limitations of both for enhanced NID cost-effectively?
+Our Contributions. In response to these challenges, we present
+New Intent Discovery LLM-assisted Clustering (NILC), a novel and
+effective framework specialized for both unsupervised and semi-
+supervised NID. Distinct from prior methods that merely focus
+on embedding learning or alignment,NILCmainly works on the
+clustering phase and operates in an iterative fashion, dynamically re-
+fining cluster assignments and text embeddings with the assistance
+of LLMs in each iteration, which enables the mutual optimization
+of both steps, and hence, circumvent the deficiency of cascaded ar-
+chitectures. More specifically, in addition to the standard Euclidean
+centroids from embeddings,NILCintroduces adual centroid scheme
+that additionally generates a semantic centroid for each cluster by
+summarizing its theme with LLMs. This design allows for capturing
+nuanced semantics neglected in embedding-only clustering, leading
+to more accurate cluster assignments. On top of that, instead of
+using static text embeddings,NILCresorts to thehard sample refine-
+mentto identify hard samples (e.g., ambiguous utterances) based
+on current clustering results and leverage in-context learning (ICL)
+and generative capabilities of LLMs for subsequent augmentation
+and clustering. The cost-efficient use of LLMs for only clusters (ex-
+emplars therein) and hard samples not only bypasses the significant
+expense for all utterances, but also avoids introducing noise and
+contamination to high-quality samples that cause performance loss.
+Furthermore, under the semi-supervised settings,NILCalso inno-
+vatively incorporates supervision into the clustering stage through
+seedingandsoft must-linkconstraints from labeled data, fostering
+improved NID performance.
+Our extensive experiments on six benchmark datasets demon-
+strate thatNILCremarkably outperforms a wide range of recent
+baselines based on embeddings or LLMs in both unsupervised and
+semi-supervised settings. The consistent superiority of ourNILC
+across various domains highlights the effectiveness of our proposed
+framework, techniques, and optimizations.
+2 Related Work
+2.1 Unsupervised Intent Discovery
+Unsupervised intent discovery partitions unlabeled utterances into
+intent categories. Early methods used traditional algorithms like
+𝐾-Means [21] andAgglomerative Clustering( AC) [11] on static em-
+beddings (e.g., TF-IDF [26], GloVe [24]), but struggled with complex
+semantics. To address this, deep clustering methods learn discrimi-
+native representations end-to-end, allowing the learned features
+to be tailored specifically for the NID task. For instance, DEC [38]
+uses an autoencoder for dimensionality reduction, DCN [30] jointly
+performs feature learning and clustering, and DeepCluster [5]
+alternates between clustering to generate pseudo-labels and su-
+pervised training. However, these purely unsupervised methods
+cannot leverage prior knowledge from available labeled data, which
+is crucial for guiding the clustering process toward more seman-
+tically coherent intents and ensuring alignment with real-world
+application requirements.
+2.2 Semi-supervised Intent Discovery
+Incorporating labeled data, semi-supervised methods achieve su-
+perior performance through two main approaches: representation
+learning and clustering-based techniques.
+Representation learning methods aim to learn a high-quality
+semantic space for text embeddings, often through contrastive
+learning. For example, MTP-CLNN [43] uses multi-task pre-training
+and a contrastive loss, while USNID [42] employs a centroid-guided
+mechanism for self-supervised targets. Clustering-based methods
+often use an iterative process. CDAC+ [20] uses pairwise constraints
+and a target distribution for refinement. DeepAligned [41] itera-
+tively refines cluster assignments after pre-training on labeled data.
+A key challenge is catastrophic forgetting, which LatentEM [44]
+mitigates with a probabilistic EM framework treating intents as
+latent variables. SDC [1] leverages model bias from a pre-trained
+model to calibrate a trainable one. These methods, while powerful,
+primarily focus on representation learning and can struggle with
+ambiguous utterances.
+2.3 New Intent Discovery with LLMs
+The advent of LLMs has introduced a new paradigm for NID. These
+methods can be categorized based on how they utilize LLMs. A
+key application is using LLMs as zero- or few-shot discoverers.
+For instance, IntentGPT [28] employs a sophisticated prompting
+strategy with a few-shot sampler and feeds discovered intents back
+into the prompt for on-the-fly learning. However, this can be costly
+for large-scale applications.
+A more common approach uses LLMs as knowledge distillers
+or supervisors to generate high-quality signals for training smaller
+models. For example, IDAS [6] uses an LLM to generate abstractive
+summaries of utterances, cleaning the input for more effective
+clustering. LANID [9] queries an LLM for pairwise relationship labels
+to construct a contrastive fine-tuning task. Similarly, GLEAN [45]
+learns from diverse LLM feedback to refine model representations.
+While these hybrid methods are effective, they often lack a deep,
+iterative integration of the LLM’s reasoning capabilities into the
+clustering process itself. Our work addresses this gap by using LLMs
+to iteratively strengthen ambiguous data points and enhance cluster
+assignments, offering greater effectiveness and interpretability.
+3 Preliminaries
+3.1 Problem Statement
+Let Y𝑘 be a set of 𝑀 known intent categories, and Y𝑢 be a set of
+𝐾−𝑀 unknown intents. Accordingly, the set of all intents (also
+referred to as labels) is then denoted by Y=Y 𝑘 ∪ Y𝑢 and |Y |=𝐾 .
+Given a set of labeled utterances from users D𝑙 ={(𝑥 𝑖, 𝑦𝑖 )|𝑦𝑖 ∈
+2
+
+===== PAGE 3 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+Unlabeled Data Labelled Data
+(a) Unsupervised NID (b) Semi-supervised NID
+Figure 1: Illustration of NID settings.
+Text Encoding
+Initial Space
+K-Means
+Learned Space
+ Training
+Figure 2: Cascaded architecture for NID.
+Y𝑘 } | D𝑙 |
+𝑖=1 , where 𝑥𝑖 is the 𝑖-th user utterance and 𝑦𝑖 stands for the
+corresponding intent, and a set D𝑢 ={𝑥 𝑖 } | D𝑢 |
+𝑖=1 of unlabeled user
+utterances,New Intent Discovery(NID) aims to identify all the intent
+categoriesY(containing both known and novel intents) inD 𝑢.
+As depicted in Fig. 1, NID has two settings, i.e., unsupervised
+and semi-supervised ones [20, 31, 41]:
+Unsupervised NID. Under the unsupervised setting, there are no
+labeled utterances available, i.e., D𝑙 =∅ . The goal is to cluster
+Dtest =D 𝑢 into𝐾distinct intent categories.
+Semi-supervised NID. In semi-supervised NID tasks, models are
+trained on training setDtrain and evaluated on abalancedtesting set
+Dtest ={(𝑥 𝑖, 𝑦𝑖 )|𝑦𝑖 ∈ Y} | Dtest |
+𝑖=1 , where the training set is composed
+of both labeled and unlabeled utterances, i.e., Dtrain =D 𝑙 ∪ D𝑢. In
+particular, under this setting, the labeled data is limited, typically
+with a labeled ratio | D𝑙 |
+| Dtrain | ≤ 10%and aknown class ratio(KCR)
+| Y𝑘 |
+𝐾 ≤ 75%. The trained models are expected to discriminate known
+intents from Dtest, while mining for new intents in the rest of
+utterances.
+3.2 Canonical Cascaded Architecture
+The majority of methods for NID follow a cascaded pipeline as
+illustrated in Fig. 2, wherein the first stage focuses on mapping all
+utterances to a semantic embedding space, i.e., encoding them as
+text embeddings, while the second stage is a standard clustering
+algorithm (e.g., 𝐾-Means [21]) applied to group these embeddings
+into intent categories. In the literature, the first phase is often
+referred to asintent learning. Apre-trained text encoder, denoted
+as PTE(·), is trained or fine-tuned depending on the specific NID
+setting to produce the learned intent space. In the unsupervised
+setting (D𝑙 =∅), the encoderPTE(·) is trained on the unlabeled data
+D𝑢. In the semi-supervised setting, it is trained onDtrain =D 𝑙 ∪D𝑢,
+leveraging information from both known intents (Y𝑘) and unlabeled
+data. After training, the final encoder maps each utterance 𝑥𝑖 to a
+Algorithm 1:NILCframework
+Input:D 𝑢 ∪ D𝑙 , a pre-trained text encoderPTE(·), a large
+language modelLLM(·), the number𝐾of intents, the
+number𝑇of iterations.
+Output:𝐾intent clusters{ C 1,C 2, . . . ,C 𝐾 }.
+1{x 𝑖 }𝑁
+𝑖=1 ←PTE( D 𝑢 ∪ D𝑙 );⊲Encoding utterances
+2{ C 𝑘 }𝐾
+𝑘=1 ←𝐾-Means++( {x 𝑖 }𝑁
+𝑖=1, 𝐾);⊲Initializing clusters
+3for𝑡←1to𝑇do
+/* Dual Centroid Scheme (DCS) */
+4for𝑘←1to𝐾do
+5Compute Euclidean centroid𝝁 𝑘 ;⊲Eq.(1)
+6Generate cluster summary𝑠 𝑘 ;⊲Eq.(2)
+7𝜽 𝑘 ←PTE(𝑠 𝑘 );⊲Eq.(3)
+8Update cluster assignments ;⊲Eq.(4)
+/* Hard Sample Refinement (HSR) */
+9Pick hard samplesHwith highest uncertainty in Eq. (8);
+10forx 𝑖 inHdo
+11Generate refined utterance ˜𝑥𝑖 ;⊲Eq.(9)
+12 ˜x𝑖 ←PTE( ˜𝑥𝑖 );
+13Conditionally updatex 𝑖 to ˜x𝑖 ;⊲Eq.(10)
+𝑑-dimensional embedding vectorx 𝑖 =PTE(𝑥 𝑖 ), yielding the learned
+intent spaceX={x 𝑖 }𝑁
+𝑖=1.
+Representative NID works following the cascaded workflow in-
+clude (i) DCN [30] that jointly performs intent learning and cluster-
+ing, (ii) USNID [42] that designs a centroid-guided mechanism for
+self-supervised contrastive learning, and (iii) LatentEM [44] that
+resorts to a probabilistic EM framework to optimize intent assign-
+ments. However, this cascaded architecture incurs inherent defi-
+ciencies. The decoupled nature of the intent learning and clustering
+stages prevents any feedback or mutual refinement. Consequently,
+the final performance is highly sensitive to the initial embedding
+quality and risks overlooking nuanced semantics, particularly for
+ambiguous or technical utterances.
+4 Methodology
+In this section, we present our clustering frameworkNILCfor
+both unsupervised and semi-supervised NID. Firstly, we provide
+an overview ofNILCin § 4.1, followed by elucidating algorithmic
+details for updating clusters and embeddings in § 4.2 and 4.3, respec-
+tively. Subsequently, § 4.4 introduces our additional optimizations
+to inject semi-supervised signals into the clustering stage. Finally,
+we conduct analyses regarding our clustering objective and the
+computational complexity ofNILCin § 4.5.
+4.1 Synoptic Overview
+NILCmainly focuses on the clustering of utterances for discovering
+new intents. At a high level,NILCproceeds in an iterative fashion,
+where each iteration involves two main stages assisted with LLMs:
+(i) updating clusters, including cluster centroids and assignments,
+and (ii) refining text embeddings based on the current clustering
+results. Aside from the Euclidean centroids averaged over the text
+embeddings in clusters, the basic idea of the first stage is to intro-
+ducesemantic centroidsgenerated by LLMs to better summarize
+the main semantic themes of detected clusters for more accurate
+3
+
+===== PAGE 4 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+Learned Space
+Dual Centroids 
+Generation
+Euclidean Centroid
+Semantic Centroid
+Updating 
+Assignments
+ℒ𝐸𝐷
+Updated Clusters
+ℒ 𝑆𝐶
+ℒ 𝑆𝑆
+Figure 3: Dual Centroid Scheme inNILC.
+cluster assignments, which is referred to asdual centroid scheme
+(DCS). The second stage is targeted to cope withhard samples,
+whose corresponding utterances are ambiguous or terse, rendering
+it hard to get informative text embeddings via the text encoder
+and determine their intent clusters subsequently with high con-
+fidence. The idea ofNILCis to harness the extensive knowledge
+in LLMs to augment these utterances, and hence, obtain refined
+text embeddings for certain cluster assignments, dubbed ashard
+sample refinement(HSR). Notice that this HSR paradigm enables
+us to capitalize on the feedback from clustering to optimize the
+text embeddings, preventing the defects of traditional cascaded
+pipelines remarked earlier.
+Algorithm 1 summarizes the main steps inNILC. More con-
+cretely, given D𝑢 ∪ D 𝑙 , a PTE(·), an LLM(·), the numbers 𝐾 of
+intents and 𝑇 of iterations,NILCbegins by encoding all the utter-
+ances {𝑥𝑖 }𝑁
+𝑖=1 in D𝑢 ∪ D𝑙 into text embeddings {x𝑖 }𝑁
+𝑖=1 (Line 1), and
+based thereon, initializes the𝐾 clusters using 𝐾-Means++ algorithm,
+a standard practice in clustering [2] (Line 2). After that,NILCstarts
+an iterative procedure for updating clusters using DCS and refining
+hard samples using HRS (Lines 3-13). In each of the𝑇 iterations, the
+DCS phase will re-calculate the Euclidean centroids {𝝁𝑘 }𝐾
+𝑘=1 of the
+current clusters {C𝑘 }𝐾
+𝑘=1, and generate semantic centroids {𝜽 𝑘 }𝐾
+𝑘=1
+through LLM(·) and PTE(·) (Lines 4-7). The cluster assignments of
+all utterance samples will later be updated accordingly at Line 8.
+Subsequently,NILCproceeds to the HSR stage, in which a small
+set of hard samples H is first identified, followed by a refinement
+of their textual contents leveraging LLM(·) and PTE(·), as well as
+a conditional update of their text embeddings (Lines 9-13).
+In the succeeding subsections, we elaborate on the details of
+generating semantic centroids with LLMs, updating cluster assign-
+ments, as well as identifying and refining hard samples with LLMs.
+4.2 Cluster Update with Dual Centroids
+As displayed in Fig. 3, the DCS is to derive an Euclidean centroid
+𝝁𝑘 and a semantic centroid 𝜽 𝑘 for each of the 𝐾 intent clusters
+{C1,C 2, . . . ,C𝐾 }. Akin to 𝐾-Means, the Euclidean centroid 𝝁𝑘 of
+cluster C𝑘 is computed as the mean of the embedding vectors of
+the samples therein, i.e.,
+𝝁𝑘 = 1
+|C𝑘 |
+∑︁
+𝑥𝑖 ∈ C𝑘
+x𝑖 .(1)
+BANKING
+The following is a cluster of online 
+banking questions. Write a single question 
+that represents the cluster concisely.
+{example_utterances}
+CLINC
+The following is a cluster of user queries. 
+Write a single question that represents the 
+cluster concisely.
+{example_utterances}
+DBPedia
+The following is a cluster of text snippets 
+describing a single type of entity. Write a 
+single, concise label for the entity type.
+{example_utterances}
+M-CID
+The following is a cluster of COVID-19 
+related user queries. Write a single question 
+that represents the cluster concisely.
+{example_utterances}
+SNIPS
+The following is a cluster of voice 
+commands. Write a single command that 
+represents the cluster concisely.
+{example_utterances}
+StackOverflow
+The following is a cluster of technical 
+questions. Write a single question that 
+represents the cluster concisely.
+{example_utterances}
+Figure 4: Prompts for generating cluster summaries.
+Although the text embeddings {x𝑖 }𝑁
+𝑖=1 are often obtained via the
+domain- or task-specificPTE, directly averaging them as centroids
+will obscure nuanced textual relationships. Moreover, such cen-
+troids have no explicit and precise semantic themes [ 8], i.e., the
+underlying intent categories are indefinite, rendering some utter-
+ances likely to be misassigned to the intent clusters. As a remedy, we
+directly summarize the utterances in each cluster C𝑘 as a semantic
+centroid𝜽 𝑘 to complement the Euclidean centroid𝝁 𝑘.
+Generating Semantic Centroids with LLMs. Instead of feeding
+all the utterances in each cluster to LLMs, which are both financially
+and computationally expensive,NILCcherry-picks a subset S𝑘 ⊂
+C𝑘 of |S𝑘 | (typically |S𝑘 |= 10) exemplars for cluster C𝑘 based on a
+certain selection strategy1, such as 𝐾-Means for maximal diversity,
+maximal marginal Relevance(MMR) for balancing relevance and
+diversity,mean average distance(MAD), andnearest neighbors(NN),
+etc. As exemplified in Fig. 4, together with a summary generation
+prompt 𝑝smry, these samples are subsequently forwarded to an LLM
+to generate a textual summary𝑠 𝑘 for clusterC 𝑘:
+𝑠𝑘 =LLM(𝑝 smry,S 𝑘 ).(2)
+Intuitively, by unleashing the extensive knowledge and remarkable
+summarization capacity of LLMs,𝑠𝑘 can convey the intent semantics
+of cluster 𝐶𝑘 more precisely. We then encode it as the semantic
+centroid in the form of embedding vectors by thePTE:
+𝜽 𝑘 =PTE(𝑠 𝑘 ),(3)
+which has the potential to assist us in correcting the misassignments
+of utterance samples in clusterC 𝑘.
+Updating Cluster Assignments. Given dual centroids 𝝁𝑘 and 𝜽 𝑘
+for each clusterC𝑘, the next task is to update the cluster assignments
+for all utterance samples. The assignments are determined through
+minimizing a joint clustering cost function based on dual centroids,
+namely,
+𝑦𝑖 =arg min
+1≤𝑘≤𝐾
+𝑓(x 𝑖 )=L ED
+𝑖 +𝛼· L SC
+𝑖 +𝛽· L SS
+𝑖 (4)
+where 𝛼 and 𝛽 stand for coefficients adjusting the importance of
+the terms LSC
+𝑖 and LSS
+𝑖 , respectively. Specifically, the first term
+1The details and evaluations are deferred to Appendix D, F.1, and G.
+4
+
+===== PAGE 5 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+Entropy
+? ? ?
+Conditional 
+Update
+Utterance                        
+Refinement
+? ? ?
+?
+?
+?
+?
+?
+?
+Hard Samples ? ? ?
+Figure 5: Hard Sample Refinement inNILC.
+LED
+𝑖 measures the Euclidean distance of samplex𝑖 to any Euclidean
+centroid𝝁 𝑘, i.e.,
+LED
+𝑖 =
+x𝑖 −𝝁 𝑘
+2 .(5)
+The other two terms, LSC
+𝑖 and LSS
+𝑖 , quantify the semantic dis-
+similarities between samplex 𝑖 and the cluster from the intra- and
+inter-cluster perspectives, respectively. More specifically,LSC
+𝑖 is de-
+fined as the dissimilarity of utterancex 𝑖 and the semantic centroid
+𝜽 𝑘 of clusterC 𝑘:
+LSC
+𝑖 =1−cos (x𝑖,𝜽 𝑘 ) .(6)
+Intuitively, this term is minimized when we assign the cluster with
+the highest semantic similarity, i.e., most relevant theme, tox 𝑖,
+which in turn encourages increasing the intra-cluster semantic
+cohesion of resulting clusters.
+Conversely, the semantic separation term LSS
+𝑖 serves as a repul-
+sive force to enhance inter-cluster distinctiveness, which is formu-
+lated as
+LSS
+𝑖 =cos(x 𝑖,𝜽 nbr(𝑘) ),(7)
+where 𝜽 nbr(𝑘) represents the other semantic centroid that is closest
+to the semantic centroid 𝜽 𝑘 of the cluster assigned tox 𝑖. Through
+additionally minimizing the similarity of samplex 𝑖 to the nearest
+neighboring semantic centroid of 𝜽 𝑘,NILCensures all utterances
+within cluster C𝑘 radically differ from the rest of the intent clusters
+in terms of semantic themes.
+4.3 Hard Sample Refinement with LLMs
+In updated clusters, there usually exist a number ofhard samples,
+which are located on the boundary of clusters, as their correspond-
+ing input utterances are usually noisy, ambiguous, overly sketchy,
+abbreviation-heavy, or cryptic due to the presence of jargon and
+slang, etc. For instance, the utterance “Confusion regarding lazi-
+ness” from StackOverflow is ambiguous, as “laziness” could refer
+to general performance issues or a specific concept in functional
+programming. This ambiguity can lead to misclassification into a
+related but incorrect cluster (e.g., LINQ queries) 2. As such, these
+samples are likely to cause the “centroid shift” since Euclidean cen-
+troids are simply averaged over within-cluster text embeddings,
+and thus, slightly distort the themes of the intent clusters and result
+in erroneous assignments. As depicted in Fig. 5, HSR mitigates this
+issue through a refinement scheme consisting of the following three
+steps. With HSR, the above utterance example can be rewritten as
+2Case studies are provided in Appendix F.2.
+You are a data refinement analyst. Your logic should be:
+1.  Analyze: Review the 'Home Cluster' and the alternative 'Neighboring 
+Clusters'.
+2.  Decide: Determine the single best cluster theme for the 'Utterance to Refine'.
+3.  Refine: Rewrite the utterance to be a perfect, unambiguous example of the 
+chosen theme, ensuring it is distinct from the other themes.
+Context: 
+Home Cluster (Current Assignment): 
+- Summary: {home_cluster_summary} - Examples: {home_c_samples}
+Neighboring Cluster #1 (Alternative): 
+- Summary: {neighbor_1_summary} - Examples: {neighbor_1_samples}
+Neighboring Cluster #2 (Alternative): 
+- Summary: {neighbor_2_summary} - Examples: {neighbor_2_samples}
+... (additional neighbor clusters) ...
+Utterance to Refine: {text_to_enhance}
+Task: Output the refined utterance ONLY . Do not include any preamble or 
+explanation.
+Refined Utterance:
+Figure 6: Prompt template for HSR.
+a more precise one “Understanding laziness in functional program-
+ming languages like Haskell, ” making it more likely to be correctly
+classified.
+Identifying Hard Samples. To identify hard utterance samples,
+we propose to assess the uncertainty of each sample’s clustering
+assignment and select a subset H comprising the top-𝛿 (typically
+𝛿= 10) samples with the highest uncertainty. Let 𝑃(C 𝑘 |x𝑖 ) be the
+posterior probability of assigning samplex 𝑖 to intent cluster C𝑘,
+i.e., soft assignment. Following the practice indeep clustering[ 38],
+we employ the classic Gaussian kernel to measure the similarity
+between samplex 𝑖 and centroid 𝝁𝑘, and then transform it into the
+posterior probability via the softmax function:
+𝑃(C 𝑘 |x𝑖 )= exp(−∥x 𝑖 −𝝁 𝑘 ∥2)
+Í𝐾
+ℓ=1 exp(−∥x 𝑖 −𝝁 ℓ ∥2)
+.
+A simple and effective way to measure the assignment uncertainty
+is the prominentShannon entropy[ 29]. In mathematical terms, for
+each samplex 𝑖, the uncertainty is formulated by
+𝐻(x 𝑖 )=−
+𝐾∑︁
+𝑘=1
+𝑃(C 𝑘 |x𝑖 ) ·log𝑃(C 𝑘 |x𝑖 ).(8)
+A high entropy value indicates that the assignment probabilities are
+evenly distributed among all 𝐾 clusters, implying high uncertainty.
+Intuitively, the larger 𝐻( x𝑖 ) is, the less confident we are about the
+cluster assignment for utterance𝑥 𝑖.
+Context-aware Rewriting. After the obtainment of the hard sam-
+ple set H,NILCenters into rewriting their original utterances with
+LLMs. Inspired by a recent finding that editing input text can be
+more effective than generating it from scratch [39], we introduce
+a context-aware rewriting mechanism that structures the LLM’s
+task to emulate a cognitive process of analysis before synthesis.
+This “judge-then-rewrite” paradigm first compels the model to an-
+alytically determine the most plausible cluster for a given hard
+sample before reformulating the utterance, thereby enhancing the
+relevance and quality of the generated text.
+This process is guided by a meticulously designed prompt tem-
+plate, denoted as 𝑝ref and detailed in Fig. 6. For each hard sample
+(i.e., ambiguous utterance) 𝑥𝑖, the prompt is furnished with rich
+in-context information pertinent to its currently assigned cluster
+5
+
+===== PAGE 6 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+C𝑘, referred to as “home” cluster, and 𝐾nbr nearest neighboring
+clusters {C𝑗 }𝐾nbr
+𝑗=1 (typically 𝐾nbr = 10), dubbed asneighboring clus-
+ters. More precisely, we include the semantic summary 𝑠𝑘 and a
+set of representative exemplars S𝑘 of home cluster C𝑘 into prompt
+𝑝ref, as well as its counterparts {𝑠 𝑗,S 𝑗 }𝐾nbr
+𝑗=1 for the 𝐾nbr neighboring
+clusters. Afterwards, the LLM is invoked to generate the refined
+utterance ˜𝑥𝑖 by
+˜𝑥𝑖 =LLM (𝑝ref, 𝑥𝑖 ) .(9)
+Conditional Update. Lastly, the revised version ˜𝑥𝑖 of utterance 𝑥𝑖
+is encoded by PTE(·) previously used as the new text embedding ˜x𝑖.
+Instead of blindly updatingx 𝑖 to ˜x𝑖 that might introduce noise from
+LLMs, we substitute ˜x𝑖 for originalx 𝑖 for subsequent clustering
+steps only if ˜x𝑖 can leads to a reduction in the clustering cost 𝑓( x𝑖 )
+of𝑥 𝑖 defined in Eq. (4). Mathematically,
+x𝑖 =
+(
+˜x𝑖 ifmin 1≤𝑘≤𝐾 𝑓( ˜x𝑖 )<min 1≤𝑘≤𝐾 𝑓(x 𝑖 ),
+x𝑖 otherwise. (10)
+This conditional update enforces that the clustering cost for each
+sample is greedily minimized even when we involve LLMs for data
+augmentation, i.e., rewriting utterances, thereby ensuring stable
+and reliable clustering results.
+4.4 Optimizations for Semi-Supervised NID
+Recall that under semi-supervised settings, we are provided with
+a limited set D𝑙 of labeled utterance samples. In previous works,
+such supervision signals are solely considered in the text encoding
+phase, which are often underexploited. In semi-supervised NID, in
+addition to applying the PTE finetuned on Dtrain containing both
+labeled and unlabeled datasets,NILCinjects ancillary knowledge
+from D𝑙 to the clustering stage through theseedingandsoft must-
+links(SML) techniques in the sequel. The high-level ideas of these
+two optimizations are illustrated in Fig. 7.
+Seeding. Taking inspiration fromseeded 𝐾-Means[ 3], we perform
+a warm-start for the clustering process by aligning a subset of
+the initial Euclidean centroids with the known intents Y𝑘 from
+the labeled dataset D𝑙 . The initial Euclidean centroids, denoted
+as {𝝁 0
+𝑘 }𝐾
+𝑘=1, are obtained by initially running 𝐾-Means++ over all
+input text embeddings (Line 2 in Algorithm 1). The seed centroids,
+{𝝁 ∗
+𝑗 }𝑀
+𝑗=1, are derived from the labeled data D𝑙 by computing the
+mean embedding for all utterances belonging to each of the 𝑀
+known intents inY 𝑘, i.e.,
+𝝁∗
+𝑗 =Mean({x 𝑖 |(𝑥 𝑖, 𝑦𝑖 ) ∈ D 𝑙, 𝑦𝑖 =𝑗}).
+The matching from {𝝁 0
+𝑘 }𝐾
+𝑘=1 to {𝝁 ∗
+𝑗 }𝑀
+𝑗=1 is framed as a linear
+assignment problem. The objective is to find an optimal mapping 𝜋
+that minimizes the total semantic distance, i.e., cosine dissimilarity,
+between the seed centroids and the initial Euclidean centroids:
+min
+𝜋
+𝑀∑︁
+𝑗=1
+
+1−cos(𝝁 ∗
+𝑗 ,𝝁 0
+𝜋(𝑗) )
+
+,(11)
+which can be readily solved using theHungarian algorithm[22].
+Once the mapping𝜋 is found, the𝑀 initial centroids are replaced
+by their corresponding seed centroids: 𝝁0
+𝜋(𝑗) ←𝝁 ∗
+𝑗 . This procedure
+anchors a portion of the clusters in the known semantic space,
+providing a strong inductive bias from the outset.
+Known 
+Intents
+Semantic 
+Centriods
+Euclidean 
+Centriods
+Seed 
+Centriods
+Novel 
+Intents
+Seeding Must-Links
+ℒ 𝑆𝑃
+Figure 7: Semi-Supervised Optimizations ofNILC.
+Soft Must-Links. Inspired by the principles ofconstrained cluster-
+ing[ 4, 36], we propose to impose constraints in the form of soft
+must-links in the course of iterative updating clusters. Such soft
+must-links aim at pulling utterance samples towards clusters that
+have been mapped to their known intents. Unlike previous con-
+strained clustering methods [ 4, 36] that rely on pre-defined and
+static pairwise constraints, our approach is dynamic and seman-
+tically driven, providing a weighted and soft pull towards known
+intents.
+This process involves two main steps. Firstly, in the𝑡-th iteration,
+a dynamic one-to-one mapping 𝜋𝑡 is established between the 𝑀
+known intents and the current𝐾 clusters. The mapping can be built
+based on either the similarities between their centroid embeddings
+or the answers from LLMs. Due to space limit, we defer the details
+and evaluations for these two strategies to Appendix E, F.3, and
+G. After that, if a cluster C𝑘 is mapped to a known intent 𝑗, i.e.,
+𝜋𝑡 (𝑘)=𝑗 , we introduce an extra term to our cost function 𝑓( x𝑖 ) in
+Eq. (4) for assigning clusters as supervision:
+LSP
+𝑖 =1−cos(x 𝑖,𝝁 ∗
+𝜋𝑡 (𝑘) ),(12)
+which seeks to minimize the distance from samplex 𝑖 to the known
+intent cluster 𝝁∗
+𝜋𝑡 (𝑘) , acting as a soft must-link between them. Con-
+sequently, this leads to our new cost function:
+𝑓 ′ (x𝑖 )=L ED
+𝑖 +𝛼· L SC
+𝑖 +𝛽· L SS
+𝑖 +𝛾· L SP
+𝑖 ,(13)
+where the hyperparameter 𝛾 controls the strength of these soft
+must-link. Note that if no mapping exists for cluster C𝑘, the cost
+function remains the same in Eq. (4).
+4.5 Analysis
+The iterative process of our framework is analogous to an Expectation-
+Maximization (EM) algorithm, seeking to find an optimal partition
+C={C 𝑘 }𝐾
+𝑘=1 and its associated representations (centroids {𝝁𝑘,𝜽 𝑘 }
+and potentially refined embeddings { ˜x𝑖 }) that minimize the global
+objective function L= Í𝐾
+𝑘=1
+Í
+x𝑖 ∈ C𝑘 𝑓 ′ (x𝑖 ). Our algorithm iter-
+atively seeks a local minimum for this objective by alternating
+between assignment and update/refinement phases.
+The 𝑇 iterations ofNILCare performed periodically at specified
+intervals, while most other iterations are standard 𝐾-Means steps.
+Regarding computational cost, most standard steps consisting of
+only 𝐾-Means have a complexity of O (𝑁 𝐾𝑑) dominated by the
+assignment phase, on which a completeNILCiteration builds with
+the same primary complexity of O (𝑁 𝐾𝑑), adding overhead from
+a fixed number of LLM calls (𝐾+𝛿 ) and the optional Hungarian
+algorithm for mapping (O (max(𝑀, 𝐾) 3)). Since 𝐾, 𝑀, 𝛿≪𝑁 , the
+6
+
+===== PAGE 7 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+Table 1: Dataset statistics.
+Dataset #Utterances(𝑁) #Intents(𝐾) Domain
+CLINC 22,500 150 General
+BANKING 13,083 77 Banking
+StackOverflow 20,000 20 Technical
+M-CID 1,745 16 Covid-19
+SNIPS 14,484 7 Voice
+DBPedia 14,000 14 Ontology
+O (𝑁 𝐾𝑑) term remains the dominant factor, and the computational
+cost ofNILCis competitive with standard𝐾-Means.
+5 Experiments
+This section experimentally evaluates the effectiveness of the pro-
+posedNILCframework. All experiments are conducted on a Linux
+machine with an NVIDIA A100 GPU (80GB RAM), AMD EPYC 7513
+CPU (2.6 GHz), and 1TB RAM. The source code and datasets are
+publicly accessible at https://github.com/HKBU-LAGAS/NILC.
+5.1 Datasets
+We conduct extensive experiments on six challenging benchmark
+datasets to evaluate the performance of our proposed method. The
+datasets include: CLINC, a multi-domain dataset with 22,500 ut-
+terances and 150 intents; BANKING, a fine-grained dataset from
+the banking domain with 13,083 utterances and 77 intents; Stack-
+Overflow, a technical question dataset with 20,000 samples across
+20 classes; SNIPS, a personal voice assistant dataset containing
+14,484 utterances with 7 intents; M-CID, which consists of 1,745
+utterances related to 16 COVID-19 service intents; and DBPedia, a
+dataset of 14,000 samples from 14 non-overlapping ontology classes.
+A summary of the dataset statistics is provided in Table 1.
+5.2 Baselines and Settings
+We compare our method against a wide range of baselines.
+Unsupervised Methods.This category does not use any labeled
+data. We compare against: SAE [34], which is based on a stacked
+autoencoder; DEC [38] and DCN [30], which are deep clustering
+frameworks; CC [17] and SCCL [40], which are based on contrastive
+learning; and USNID [42], which leverages pre-training for intent
+discovery.
+Semi-Supervised Methods.These methods leverage a small amount
+of labeled data. This category includes methods from various tech-
+nical approaches: constrained clustering (KCL [13], MCL [14]); novel
+category discovery adapted from computer vision (DTC [12], GCD [33]);
+and methods for new intent discovery (CDAC+ [20], DeepAligned [41],
+SDC [1], MTP-CLNN [43], LatentEM [44]). We also include LANID [9],
+which uses an LLM to generate pairwise relationship labels for
+contrastive fine-tuning; and IntentGPT [28], which employs the
+LLM as a few-shot discoverer through a sophisticated prompting
+strategy. Additionally, we evaluate USNID in its semi-supervised
+setting.
+Unless specified otherwise, we employ USNID as PTE(·) and
+GPT-4o-Mini as LLM(·) inNILC. The detailed settings for hy-
+perparameters are provided in Appendix C. Following prior stud-
+ies [9, 28, 42, 43],normalized mutual information(NMI),adjusted
+Table 2: Ablation study onNILC.
+Variant DBPedia M-CID StackOverflow
+NMI/ARI/ACC NMI/ARI/ACC NMI/ARI/ACC
+NILC(unsup.) 78.21/65.61/73.43 71.87/52.36/68.77 72.08/64.35/76.62
+w/o DCS 77.14/64.25/72.00 69.49/49.25/67.34 71.67/63.95/76.45
+w/o HSR 77.49/64.87/72.71 69.89/49.93/67.62 71.80/63.93/76.45
+NILC(semi.) 89.99/84.88/92.00 83.42/73.20/85.10 80.73/76.67/87.28
+w/o DCS 88.61/83.12/91.00 80.75/69.33/81.95 80.56/75.42/86.60
+w/o HSR 88.73/83.43/91.14 81.42/70.37/82.81 80.57/76.09/86.98
+w/o Seeding 89.36/84.19/91.57 82.20/71.73/83.95 80.53/76.36/87.08
+w/o SML 89.09/83.87/91.43 82.06/71.33/83.67 80.28/76.16/86.95
+0.1 0.3 0.5 0.7 0.9
+87.50
+87.75
+88.00
+88.25
+88.50
+ANA
+(a) DBPEDIA
+0.1 0.3 0.5 0.7 0.9
+77.00
+77.75
+78.50
+79.25
+80.00
+(b) MCID
+0.1 0.3 0.5 0.7 0.9
+80.80
+80.95
+81.10
+81.25
+81.40
+(c) StackOverflow
+Figure 8: Varying𝛼.
+rand score(ARI), andclustering accuracy(ACC) are used as NID
+metrics.
+5.3 NID Performance
+Table 3 reports the NMI, ARI, and ACC scores forNILCand all
+baseline methods on the six benchmark datasets. We can draw
+several key observations.
+First, under the unsupervised setting,NILCconsistently and sig-
+nificantly outperforms all baselines across all datasets. For instance,
+on the M-CID dataset,NILCachieves an improvement of 7.22% in
+NMI, 7.72% in ARI, and 11.38% in ACC over the strongest baseline,
+USNID. This demonstrates the effectiveness of our LLM-assisted
+DCS and HSR in discovering coherent intent clusters without any
+labeled data.
+Second, in the more practical semi-supervised setting,NILC
+continues to establish its superiority. It surpasses all recent and
+competitive baselines, including those that also leverage LLMs like
+LANID and IntentGPT. On the CLINC dataset, for example,NILC
+improves upon the runner-up USNID by 0.41% in NMI, 1.76% in
+ARI, and 1.67% in ACC. These gains are consistent across diverse
+domains, from general intents in CLINC to technical questions in
+StackOverflow, validating the robustness of injecting supervised
+signals through IS and ML within our iterative framework.
+Another important observation is that while methods based on
+deep representation learning (e.g., USNID, MTP-CLNN) form a strong
+baseline, our framework’s ability to iteratively refine both cluster
+assignments and embeddings provides an additional performance
+boost. This highlights the limitations of a static, cascaded approach
+and confirms the benefits of a more synergistic methodology where
+the clustering process and embedding space mutually enhance each
+other with the aid of an LLM’s reasoning capabilities.
+7
+
+===== PAGE 8 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+Table 3: NID Performance comparison. (best bolded and runner-up underlined )
+Method CLINC BANKING StackOverflow M-CID SNIPS DBPedia
+NMI/ARI/ACC NMI/ARI/ACC NMI/ARI/ACC NMI/ARI/ACC NMI/ARI/ACC NMI/ARI/ACC
+Unsupervised
+SAE74.07/32.06/47.80 60.01/24.17/37.94 46.35/29.65/51.62 50.49/43.61/53.07 76.07/69.80/81.63 71.34/57.57/70.07
+DEC75.14/32.22/49.24 62.85/25.94/38.84 60.26/36.92/59.93 51.09/44.64 /53.73 84.49/80.58/87.80 74.54/59.87/70.74
+DCN75.15/32.20/49.23 62.81/25.92/38.83 60.41/37.02/60.00 51.09/44.64 /53.73 85.52/80.61/87.80 74.57/59.89 /70.76
+CC66.05/18.34/33.09 44.64/9.73/21.21 20.38/9.21/21.99 55.75/33.08/50.29 82.96/77.02/85.90 71.56/53.29/66.79
+SCCL79.14/38.12/49.96 63.43/26.32/39.92 68.69/36.97/68.28 55.18/30.05/48.71 72.88/55.53/68.81 77.02 /59.29/67.57
+USNID91.45 /70.02 /77.06 75.61 /43.96 /55.09 71.49 /52.13 /69.20 64.65 /41.51/57.39 89.46 /85.72 /91.43 75.15/58.90/68.06
+NILC91.58/71.53/78.36 77.43/47.74/59.45 72.08/64.35/76.62 71.87/52.36/68.77 91.56/90.34/95.57 78.21/65.61/73.43
+Improv. +0.13/+1.51/+1.30 +1.82/+3.78/+4.36 +0.59/+12.22/+7.42 +7.22/+7.72/+11.38 +2.10/+4.62/+4.14 +1.19/+5.72/+2.67
+Semi-Supervised
+KCL86.10/58.86/69.22 73.07/45.49/59.27 64.84/55.86/71.06 44.10/22.29/40.92 77.94/64.11/74.00 78.78/61.63/69.13
+MCL87.38/61.48/70.39 74.46/48.07/61.52 63.24/55.97/71.31 55.25/35.06/53.44 81.07/67.75/74.44 79.94/64.22/72.73
+DTC89.43/67.26/77.61 73.98/43.95/56.11 62.64/53.32/70.36 33.78/11.43/29.80 73.50/62.83/74.01 77.72/58.98/68.14
+CDAC+85.93/55.81/68.01 68.03/35.61/48.77 55.85/41.82/62.53 55.64/32.97/52.92 83.13/77.36/86.97 80.23/65.38/75.34
+GCD88.99/65.58/76.42 71.99/42.85/56.43 60.80/42.25/65.28 60.71/40.80/58.71 81.52/78.10/89.72 79.36/64.81/76.63
+DeepAligned93.89/79.75/86.49 79.12/52.46/63.73 73.83/60.26/77.87 48.34/23.28/41.26 88.09/85.21/92.71 84.34/69.99/78.86
+MTP-CLNN95.44/84.23/89.30 84.63/64.32/75.33 73.88/64.04/79.68 76.76/63.29/78.08 89.95/87.90/93.39 80.17/67.13/78.14
+LatentEM94.86/82.40/88.40 81.81/57.96/70.42 75.46/63.30/74.30 68.40/48.12/63.61 82.89/76.32/83.4391.46/83.40 /87.00
+USNID96.46 /86.49 /90.20 87.67 /69.93 /78.52 80.01 /74.74 /85.61 79.04/66.53/78.83 93.32 /91.94 /96.28 86.29/76.79/85.40
+SDC95.33/83.85/89.32 85.11/66.16/77.22 77.45/60.10/80.25 46.69/22.13/41.52 89.04/86.57/94.04 80.03/67.41/81.53
+IntentGPT ♦ 96.06/84.76/88.76 85.94/66.66/77.21 - - - -
+LANID96.08/85.25/89.81 87.18/68.56/76.75 75.30/64.71/77.42 82.53 /69.84 /81.09 91.70/90.23/94.75 85.38/74.72/83.87
+NILC96.87/88.25/91.87 87.74/71.30/81.07 80.73/76.67/87.28 83.42/73.20/85.10 95.61/95.14/97.8689.99 /84.88/92.00
+Improv. +0.41/+1.76/+1.67 +0.07/+1.37/+2.55 +0.72/+1.93/+1.67 +0.89/+3.36/+4.01 +2.29/+3.20/+1.58 -1.47/+1.48/+5.00
+♦Results are taken from the original paper. Missing values (-) indicate that the results are not available.
+Table 4: Performance comparison ofNILCon various en-
+coders across different datasets.
+Method DBPedia M-CID StackOverflow
+(NMI/ARI/ACC) (NMI/ARI/ACC) (NMI/ARI/ACC)
+SentenceBERT70.34/54.58/67.71 60.30/37.19/59.03 68.08/55.67/67.32
+NILC(SentenceBERT) 71.29/56.85/72.86 67.89/39.17/65.04 70.82/57.35/69.08
+Instructor70.79/57.65/71.86 56.46/31.57/49.28 74.21/62.81/77.28
+NILC(Instructor) 77.70/64.66/73.43 62.55/40.62/59.03 75.78/63.00/77.40
+MTP-CLNN80.17/67.13/78.14 76.76/63.29/78.08 73.88/64.04/79.68
+NILC(MTP-CLNN) 81.23/68.42/79.56 77.18/64.23/78.85 74.69/65.27/80.54
+LatentEM91.46/83.40/87.00 68.40/48.12/63.61 75.46/63.30/74.30
+NILC(LatentEM) 91.52/85.61/89.75 69.14/51.24/64.97 76.34/64.29/75.72
+0.1 0.3 0.5 0.7 0.9
+87.50
+87.75
+88.00
+88.25
+88.50
+ANA
+(a) DBPEDIA
+0.1 0.3 0.5 0.7 0.9
+78.50
+79.00
+79.50
+80.00
+80.50
+(b) MCID
+0.1 0.3 0.5 0.7 0.9
+80.60
+80.80
+81.00
+81.20
+81.40
+(c) StackOverflow
+Figure 9: Varying𝛽.
+5.4 Ablation Study
+To validate the effectiveness of the core components ofNILC, we
+conduct a series of ablation studies. As shown in Table 2, we analyze
+0.1 0.3 0.5 0.7 0.9
+87.50
+87.75
+88.00
+88.25
+88.50
+ANA
+(a) DBPEDIA
+0.1 0.3 0.5 0.7 0.9
+78.00
+78.50
+79.00
+79.50
+80.00
+(b) MCID
+0.1 0.3 0.5 0.7 0.9
+80.80
+81.00
+81.20
+81.40
+81.60
+(c) StackOverflow
+Figure 10: Varying𝛾.
+5 10 15 20 25
+88.00
+88.20
+88.40
+88.60
+88.80
+ANA
+(a) DBPEDIA
+5 10 15 20 25
+77.75
+78.50
+79.25
+80.00
+80.75
+(b) MCID
+5 10 15 20 25
+81.30
+81.33
+81.36
+81.39
+81.42
+(c) StackOverflow
+Figure 11: Varying the number𝛿of hard samples.
+the influence of removing key components fromNILCin both
+unsupervised and semi-supervised settings. In the unsupervised
+setting, removing either DCS or HSR leads to a noticeable drop in
+performance across all tested datasets. For example, on DBPedia,
+removing DCS decreases the NMI by 1.07%, while removing HSR
+also degrades performance, confirming that both components are
+crucial for discovering high-quality clusters.
+8
+
+===== PAGE 9 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+2 4 6 8 10
+88.10
+88.18
+88.26
+88.34
+88.42
+ANA
+(a) DBPEDIA
+2 4 6 8 10
+77.50
+78.15
+78.80
+79.45
+80.10
+(b) MCID
+2 4 6 8 10
+81.20
+81.25
+81.30
+81.35
+81.40
+(c) StackOverflow
+Figure 12: Varying the number 𝐾nbr of neighboring clusters.
+1 2 3 4 5
+87.50
+87.80
+88.10
+88.40
+88.70
+ANA
+(a) DBPEDIA
+1 2 3 4 5
+78.00
+78.50
+79.00
+79.50
+80.00
+(b) MCID
+1 2 3 4 5
+81.00
+81.15
+81.30
+81.45
+81.60
+(c) StackOverflow
+Figure 13: Varying the number𝑇ofNILCiterations.
+The same trend holds in the semi-supervised setting. Disabling
+DCS or HSR consistently lowers the NMI, ARI, and ACC scores.
+We also study the impact of removing the semi-supervised compo-
+nents: seeding and SML. The results show that both components
+contribute positively to the final performance. For instance, on M-
+CID, removing SML causes the ARI to drop from 73.20% to 71.33%.
+These findings underscore that each component inNILCplays an
+integral and synergistic role in its overall effectiveness.
+5.5 Parameter Analysis
+Let ANA be the average of ACC, NMI, and ARI. We conduct experi-
+ments to analyze the performance ofNILCagainst strong competi-
+tors under different NID settings and the sensitivity ofNILCto its
+key hyperparameters.
+Known Class Ratio. Fig. 14 illustrates the performance of our
+method compared to strong baselines (LANID, USNID) as the Known
+Class Ratio (KCR) varies in {25%, 50%, 75%}. Across different datasets
+(DBPedia, MCID, and StackOverflow), our method consistently out-
+performs the others at every KCR level. Notably, the performance
+of all methods generally improves with a higher KCR, which is
+expected as more labeled data provides better supervision. How-
+ever, the performance gap between our method and the competitors
+remains significant, highlighting the robustness ofNILCeven in
+low-resource settings.
+Hyperparameter Sensitivity. We analyze the impact of the clus-
+tering cost weights 𝛼, 𝛽, and 𝛾 on DBPEDIA, MCID, and StackOver-
+flow, with results shown in Figs. 8, 9, and 10. We can observe that
+NILC’s performance remains stable across a wide range of values
+for each hyperparameter. For example, varying𝛼 in {0.1, 0.3, 0.5, 0.7,
+0.9} on StackOverflow results in only minor fluctuations in ANA,
+which stays within a tight range of 80.86 to 81.24. This indicates
+that our method is not overly sensitive to the precise tuning of
+these weights, making it practical for real-world applications.
+In-Context Learning Parameters. We examine the influence of
+key in-context learning (ICL) parameters. For selected hard samples,
+as shown in Fig. 11, it shows that a moderate number in {10, 15}
+often yields the best results on MCID, while performance on other
+NILC LANID USNID
+25% 50% 75%
+78.00
+81.00
+84.00
+87.00
+90.00
+ANA
+(a)DBPEDIA
+25% 50% 75%
+64.00
+68.50
+73.00
+77.50
+82.00
+(b)MCID
+25% 50% 75%
+72.00
+74.50
+77.00
+79.50
+82.00
+(c)StackOverflow
+Figure 14: Varying KCR.
+GPT-4o-Mini GPT-4.1
+Gemini-1.5-Pro Qwen-Plus Deepseek-V3
+75.00
+78.75
+82.50
+86.25
+90.00
+ANA
+(a)DBPEDIA
+72.00
+74.50
+77.00
+79.50
+82.00
+(b)MCID
+78.00
+79.00
+80.00
+81.00
+82.00
+(c)StackOverflow
+Figure 15: Varying LLMs.
+datasets is less sensitive. Fig. 12 shows the impact of the number
+of neighboring clusters used for context. Performance is generally
+robust, with the tendency that higher values deliver stronger results.
+Finally, Fig. 13 indicates that the model benefits from multiple LLM-
+drivenNILCiterations, with performance generally improving or
+stabilizing after 3 iterations. This suggests that a few rounds of
+refinement are sufficient to achieve significant gains.
+Pre-trained Text Encoders. We investigate the impact of differ-
+ent PTE(·) onNILC’s performance. As shown in Table 4, we replace
+USNID with four models: SentenceBERT [25], Instructor [32],
+MTP-CLNN, and LatentEM. The results clearly demonstrate that
+NILCconsistently enhances the performance of all encoders across
+DBPedia, M-CID, and StackOverflow. For instance, when applied to
+Instructor on DBPedia,NILCimproves the NMI from 70.79% to
+77.70%, ARI from 57.65% to 64.66%, and ACC from 71.86% to 73.43%.
+This underscores the robustness and versatility ofNILC, as it is not
+dependent on a specific encoder but can effectively augment various
+text representation models to achieve better clustering outcomes.
+Large Language Models. We evaluate the performance ofNILC
+with different LLMs, including GPT-4o-Mini, GPT-4.1, Qwen-Plus,
+Gemini-1.5-Pro, and Deepseek-V3. As shown in Fig. 15, all LLMs
+achieve competitive results, indicating that our framework is robust
+and not overly sensitive to the choice of a specific LLM. This flexi-
+bility allows users to choose an LLM that best fits computational
+and financial constraints without a significant drop in performance,
+highlighting the practical applicability ofNILC.
+6 Conclusion
+In this paper, we proposeNILC, a framework for New Intent Dis-
+covery that synergizes embedding-based clustering and Large Lan-
+guage Models. Our method iteratively refines cluster assignments
+and text embeddings, featuring the dual centroid scheme (Euclidean
+and LLM-semantic) and an integrated hard sample refinement mech-
+anism. We also demonstrate how to inject semi-supervised signals
+9
+
+===== PAGE 10 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+through seeding and soft must-links. Experiments on six bench-
+mark datasets show thatNILCconsistently achieves state-of-the-art
+performance in both unsupervised and semi-supervised settings,
+validating our integrated, LLM-assisted approach.
+Acknowledgments
+This work is partially supported by the National Natural Science
+Foundation of China (No. 62302414), the Hong Kong RGC ECS
+grant (No. 22202623) and YCRG (No. C2003-23Y), the Huawei Gift
+Fund, and Guangdong and Hong Kong Universities “1+1+1” Joint
+Research Collaboration Scheme, project No.: 2025A0505000002.
+Ethical Considerations
+The direct negative societal impacts of this research—specifically
+with respect to fairness, privacy, and security—are minimal. Nonethe-
+less, as with other NID solutions, erroneous results by the method
+may affect system functionality. Although the algorithm’s effec-
+tiveness has been extensively validated through experiments, occa-
+sional inaccuracies, particularly when processing noisy data, are
+still possible. To mitigate these risks, it is recommended to enhance
+data quality through rigorous data cleaning and preprocessing prior
+to method deployment.
+References
+[1] Wenbin An, Haonan Lin, Jiahao Nie, Feng Tian, Wenkai Shi, Yaqiang Wu, Qiany-
+ing Wang, and Ping Chen. 2025. Unleashing the Potential of Model Bias for
+Generalized Category Discovery. InAAAI, Vol. 39. 15365–15373.
+[2] David Arthur and Sergei Vassilvitskii. 2007. k-means++ the advantages of careful
+seeding. InProceedings of the eighteenth annual ACM-SIAM symposium on Discrete
+algorithms. 1027–1035.
+[3] Sugato Basu, Arindam Banerjee, and Raymond J Mooney. 2002. Semi-supervised
+clustering by seeding. InProceedings of the nineteenth international conference on
+machine learning. 27–34.
+[4] Sugato Basu, Arindam Banerjee, and Raymond J Mooney. 2004. Active semi-
+supervision for pairwise constrained clustering. InProceedings of the 2004 SIAM
+international conference on data mining. SIAM, 333–344.
+[5] Mathilde Caron, Piotr Bojanowski, Armand Joulin, and Matthijs Douze. 2018.
+Deep clustering for unsupervised learning of visual features. InProceedings of
+the European conference on computer vision (ECCV). 132–149.
+[6] Maarten De Raedt, Fréderic Godin, Thomas Demeester, and Chris Develder.
+2023. IDAS: Intent discovery with abstractive summarization.arXiv preprint
+arXiv:2305.19783(2023).
+[7] Liesbeth Degand and Philippe Muller. 2020. Introduction to the special issue on
+dialogue and dialogue systems.Traitement Automatique des Langues61, 3 (2020),
+7–15.
+[8] Jairo Diaz-Rodriguez. 2025. k-LLMmeans: Summaries as Centroids for Inter-
+pretable and Scalable LLM-Based Text Clustering.arXiv e-prints(2025), arXiv–
+2502.
+[9] Lu Fan, Jiashu Pu, Rongsheng Zhang, and Xiao-Ming Wu. 2025. Lanid: Llm-
+assisted new intent discovery.arXiv preprint arXiv:2503.23740(2025).
+[10] Xibin Gao, Radhika Arava, Qian Hu, Thahir Mohamed, Wei Xiao, Zheng Gao, and
+Mohammad AbdelHady. 2021. Graphire: Novel intent discovery with pretraining
+on prior knowledge using contrastive learning.Technical Report(2021).
+[11] K Chidananda Gowda and GJPR Krishna. 1978. Agglomerative clustering using
+the concept of mutual nearest neighbourhood.Pattern recognition10, 2 (1978),
+105–112.
+[12] Kai Han, Andrea Vedaldi, and Andrew Zisserman. 2019. Learning to discover
+novel visual categories via deep transfer clustering. InProceedings of the IEEE/CVF
+international conference on computer vision. 8401–8409.
+[13] Yen-Chang Hsu, Zhaoyang Lv, and Zsolt Kira. 2017. Learning to cluster in order
+to transfer across domains and tasks.arXiv preprint arXiv:1711.10125(2017).
+[14] Yen-Chang Hsu, Zhaoyang Lv, Joel Schlosser, Phillip Odom, and Zsolt Kira.
+2019. Multi-class classification without multi-class labels.arXiv preprint
+arXiv:1901.00544(2019).
+[15] Haoyang Li, Xin Wang, Ziwei Zhang, Jianxin Ma, Peng Cui, and Wenwu Zhu. 2021.
+Intention-aware sequential recommendation with structured intent transition.
+IEEE Transactions on Knowledge and Data Engineering34, 11 (2021), 5403–5414.
+[16] Yinfeng Li, Chen Gao, Xiaoyi Du, Huazhou Wei, Hengliang Luo, Depeng Jin, and
+Yong Li. 2022. Automatically discovering user consumption intents in meituan.
+InProceedings of the 28th ACM SIGKDD Conference on Knowledge Discovery and
+Data Mining. 3259–3269.
+[17] Yunfan Li, Peng Hu, Zitao Liu, Dezhong Peng, Joey Tianyi Zhou, and Xi Peng.
+2021. Contrastive clustering. InProceedings of the AAAI conference on artificial
+intelligence, Vol. 35. 8547–8555.
+[18] Jinggui Liang, Lizi Liao, Hao Fei, and Jing Jiang. 2024. Synergizing large language
+models and pre-trained smaller models for conversational intent discovery. In
+Findings of the Association for Computational Linguistics ACL 2024. 14133–14147.
+[19] I-Fan Lin, Faegheh Hasibi, and Suzan Verberne. 2025. SPILL: Domain-Adaptive
+Intent Clustering based on Selection and Pooling with Large Language Models.
+arXiv preprint arXiv:2503.15351(2025).
+[20] Ting-En Lin, Hua Xu, and Hanlei Zhang. 2020. Discovering new intents via
+constrained deep adaptive clustering with cluster refinement. InProceedings of
+the AAAI Conference on Artificial Intelligence, Vol. 34. 8360–8367.
+[21] James B McQueen. 1967. Some methods of classification and analysis of multi-
+variate observations. InProc. of 5th Berkeley Symposium on Math. Stat. and Prob.
+281–297.
+[22] G Ayorkor Mills-Tettey, Anthony Stentz, and M Bernardine Dias. 2007. The
+dynamic hungarian algorithm for the assignment problem with changing costs.
+Robotics Institute, Pittsburgh, PA, Tech. Rep. CMU-RI-TR-07-277 (2007).
+[23] Yutao Mou, Keqing He, Yanan Wu, Pei Wang, Jingang Wang, Wei Wu, Yi Huang,
+Junlan Feng, and Weiran Xu. 2022. Generalized intent discovery: Learning from
+open world dialogue system.arXiv preprint arXiv:2209.06030(2022).
+[24] Jeffrey Pennington, Richard Socher, and Christopher D Manning. 2014. Glove:
+Global vectors for word representation. InProceedings of the 2014 conference on
+empirical methods in natural language processing (EMNLP). 1532–1543.
+[25] Nils Reimers and Iryna Gurevych. 2019. Sentence-bert: Sentence embeddings
+using siamese bert-networks.arXiv preprint arXiv:1908.10084(2019).
+[26] Stephen E Robertson and Steve Walker. 1994. Some simple effective approxi-
+mations to the 2-poisson model for probabilistic weighted retrieval. InSIGIR.
+Springer, 232–241.
+[27] Aaron Rodrigues, Mahmood Hegazy, and Azzam Naeem. 2025. From Intent
+Discovery to Recognition with Topic Modeling and Synthetic Data.arXiv preprint
+arXiv:2505.11176(2025).
+[28] Juan A Rodriguez, Nicholas Botzer, David Vazquez, Christopher Pal, Marco
+Pedersoli, and Issam Laradji. 2024. Intentgpt: Few-shot intent discovery with
+large language models.arXiv preprint arXiv:2411.10670(2024).
+[29] Claude E Shannon. 1948. A mathematical theory of communication.The Bell
+system technical journal27, 3 (1948), 379–423.
+[30] Xiang Shen, Yinge Sun, Yao Zhang, and Mani Najmabadi. 2021. Semi-supervised
+intent discovery with contrastive learning. InProceedings of the 3rd Workshop on
+Natural Language Processing for Conversational AI. 120–129.
+[31] Xiaoshuai Song, Keqing He, Pei Wang, Guanting Dong, Yutao Mou, Jingang
+Wang, Yunsen Xian, Xunliang Cai, and Weiran Xu. 2023. Large language models
+meet open-world intent discovery and recognition: An evaluation of chatgpt.
+arXiv preprint arXiv:2310.10176(2023).
+[32] Hongjin Su, Weijia Shi, Jungo Kasai, Yizhong Wang, Yushi Hu, Mari Ostendorf,
+Wen-tau Yih, Noah A Smith, Luke Zettlemoyer, and Tao Yu. 2022. One embedder,
+any task: Instruction-finetuned text embeddings.arXiv preprint arXiv:2212.09741
+(2022).
+[33] Sagar Vaze, Kai Han, Andrea Vedaldi, and Andrew Zisserman. 2022. Generalized
+category discovery. InProceedings of the IEEE/CVF conference on computer vision
+and pattern recognition. 7492–7501.
+[34] Pascal Vincent, Hugo Larochelle, Isabelle Lajoie, Yoshua Bengio, Pierre-Antoine
+Manzagol, and Léon Bottou. 2010. Stacked denoising autoencoders: Learning
+useful representations in a deep network with a local denoising criterion.Journal
+of machine learning research11, 12 (2010).
+[35] Hongtao Wang, Taiyan Zhang, Renchi Yang, and Jianliang Xu. 2025. Cequel:
+Cost-Effective Querying of Large Language Models for Text Clustering. InCIKM.
+[36] Xiang Wang, Buyue Qian, and Ian Davidson. 2014. On constrained spectral
+clustering and its applications.Data Mining and Knowledge Discovery28 (2014),
+1–30.
+[37] Yu Wang, Zhengyang Wang, Hengrui Zhang, Qingyu Yin, Xianfeng Tang, Ying-
+han Wang, Danqing Zhang, Limeng Cui, Monica Cheng, Bing Yin, et al . 2023.
+Exploiting intent evolution in e-commercial query recommendation. InKDD.
+5162–5173.
+[38] Junyuan Xie, Ross Girshick, and Ali Farhadi. 2016. Unsupervised deep embedding
+for clustering analysis. InInternational conference on machine learning. PMLR,
+478–487.
+[39] Fanghua Ye, Meng Fang, Shenghui Li, and Emine Yilmaz. 2023. Enhancing
+conversational search: Large language model-aided informative query rewriting.
+arXiv preprint arXiv:2310.09716(2023).
+[40] Dejiao Zhang, Feng Nan, Xiaokai Wei, Shangwen Li, Henghui Zhu, Kathleen
+McKeown, Ramesh Nallapati, Andrew Arnold, and Bing Xiang. 2021. Supporting
+clustering with contrastive learning.arXiv preprint arXiv:2103.12953(2021).
+[41] Hanlei Zhang, Hua Xu, Ting-En Lin, and Rui Lyu. 2021. Discovering new intents
+with deep aligned clustering. InProceedings of the AAAI Conference on Artificial
+Intelligence, Vol. 35. 14365–14373.
+10
+
+===== PAGE 11 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+[42] Hanlei Zhang, Hua Xu, Xin Wang, Fei Long, and Kai Gao. 2023. A clustering
+framework for unsupervised and semi-supervised new intent discovery.IEEE
+Transactions on Knowledge and Data Engineering36, 11 (2023), 5468–5481.
+[43] Yuwei Zhang, Haode Zhang, Li-Ming Zhan, Xiao-Ming Wu, and Albert Lam.
+2022. New intent discovery with pre-training and contrastive learning.arXiv
+preprint arXiv:2205.12914(2022).
+[44] Yunhua Zhou, Guofeng Quan, and Xipeng Qiu. 2023. A probabilistic framework
+for discovering new intents. InProceedings of the 61st Annual Meeting of the
+Association for Computational Linguistics (Volume 1: Long Papers). 3771–3784.
+[45] Henry Peng Zou, Siffi Singh, Yi Nian, Jianfeng He, Jason Cai, Saab Mansour,
+and Hang Su. 2025. Glean: Generalized category discovery with diverse and
+quality-enhanced llm feedback.arXiv preprint arXiv:2502.18414(2025).
+A Notation
+Table 5 provides a summary of the key notations used throughout
+this paper.
+Table 5: Summary of notations.
+Symbol Description
+Y,Y𝑘,Y𝑢 Sets of all, known, and unknown intents.
+𝐾, 𝑀Total and known intent counts.
+D𝑙,D 𝑢 Sets of labeled and unlabeled utterances.
+D𝑡𝑟 𝑎𝑖𝑛,D 𝑡𝑒𝑠𝑡 Training and testing sets.
+𝑋 , 𝑥𝑖 Set of utterances and the𝑖-th utterance.
+X,x𝑖 Set of utterance embeddings and the embedding for𝑥𝑖.
+𝑦𝑖 The𝑖-th utterance’s intent.
+𝑁 , 𝑑Number of utterances and embedding dimension.
+𝑇 , 𝑡Total iterations and current iteration index.
+PTE(·)Pre-trained Text Encoder.
+LLM(·)Large Language Model for generation and refinement.
+𝑝smry The prompt template for summary generation.
+C𝑘,𝝁 𝑘 The𝑘-th cluster and its Euclidean centroid.
+𝜽𝑘, 𝑠𝑘 The semantic centroid and textual summary for clusterC𝑘.
+𝜽nbr(𝑘) The nearest neighboring semantic centroid to𝜽𝑘.
+S𝑘 Set of representative exemplars from clusterC𝑘.
+𝑓(·)The clustering cost function.
+cos(·)Cosine similarity between two utterance embeddings.
+LED The Euclidean distance cost.
+LSC, 𝛼The semantic cohesion cost and its weight.
+LSS, 𝛽The semantic separation cost and its weight.
+𝑝ref The prompt template for utterance refinement.
+HSet of identified hard samples for refinement.
+𝐻(·), 𝛿Shannon entropy function and the number of hard samples.
+𝐾nbr The number of neighboring clusters for HSR context.
+˜𝑥𝑖, ˜x𝑖 Refined utterance and its new embedding.
+𝑠ℎ,S ℎ Summary and exemplars of a sample’s home cluster.
+{𝝁0
+𝑘 }𝐾
+𝑘=1 The initial Euclidean centroids.
+{𝝁∗
+𝑗 }𝑀
+𝑗=1 Seed centroids from labeled dataD𝑙.
+LSP, 𝛾The supervised cost and its weight.
+Mean(·)The mean of a set of embeddings.
+B Baseline Repositories
+Table 6 lists the public code repositories used for the baseline meth-
+ods in our experiments.
+Table 6: Code repositories for baselines.
+Baseline Code Repository
+SAE/DEChttps://github.com/piiswrong/dec
+DCNhttps://github.com/boyangumn/DCN
+CChttps://github.com/XLearning-SCU/2021-AAAI-CC
+SCCLhttps://github.com/amazon-science/sccl
+KCL/MCLhttps://github.com/GT-RIPL/L2C
+DTChttps://github.com/k-han/DTC
+CDAC+https://github.com/thuiar/CDAC-plus
+GCDhttps://github.com/sgvaze/generalized-category-discovery
+DeepAlignedhttps://github.com/HanleiZhang/DeepAligned-Clustering
+MTP-CLNNhttps://github.com/fanolabs/NID_ACLARR2022
+LatentEMhttps://github.com/zyh190507/Probabilistic-discovery-new-intents
+USNIDhttps://github.com/thuiar/TEXTOIR
+SDChttps://github.com/Lackel/SDC
+LANIDhttps://github.com/floatSDSDS/LANID
+C Hyperparameter Settings
+Table 7 details the hyperparameter configurations. Across all set-
+tings, we employ USNID as PTE(·) and GPT-4o-Mini as LLM(·). We
+use fixed parameters for DCS and HSR: |S𝑘 |= 10, 𝛿= 10, and
+𝐾nbr = 10. For brevity, these constant values are omitted from the
+main hyperparameter table.
+We can observe that MMR proves to be the most effective choice
+in the majority of cases. Notably, for the semi-supervised experi-
+ments on the BANKING and CLINC datasets, we opt for a similarity-
+based mapping strategy instead of one reliant on the LLM. This is
+because these datasets feature a large number of known intents
+(over a hundred). The LLM struggles to fully comprehend and ac-
+curately map such a wide range of intents while strictly adhering
+to the required output format. Consequently, a direct similarity-
+based mapping provides a more robust and effective solution in
+high-cardinality scenarios.
+Table 7: Hyperparameter settings forNILC.
+Setting Dataset Selection Strategy𝑇 𝛼 𝛽 𝛾Mapping StrategyUnsupervised
+BANKING MMR 3 0.5 0.5 – –
+CLINC MMR 3 0.5 0.3 – –
+DBPedia MMR 3 0.9 0.5 – –
+M-CID NN 2 0.3 0.3 – –
+SNIPS MMR 3 0.3 0.5 – –
+StackOverflow MMR 3 0.9 0.1 – –
+Semi-Supervised
+BANKING MMR 3 0.9 0.3 0.5 Similarity-based
+CLINC MMR 3 0.5 0.5 0.5 Similarity-based
+DBPedia MAD 3 0.5 0.5 0.5 LLM-based
+M-CID NN 3 0.3 0.1 0.5 LLM-based
+SNIPS MMR 3 0.5 0.5 0.5 LLM-based
+StackOverflow MMR 3 0.9 0.7 0.1 LLM-based
+D Selection Strategies forS 𝑘
+𝐾-Means++. This strategy adapts the seeding procedure of𝐾-Means++
+to select a geometrically diverse set of exemplars. The selection
+is iterative. Let S (𝑖)
+𝑘 be the set of 𝑖 selected exemplars. The first
+exemplar,x 1, is chosen uniformly at random from C𝑘 to form S (1)
+𝑘 .
+For 𝑖= 2, . . . ,|S 𝑘 |, each subsequent exemplarx 𝑖 is chosen from
+the remaining embeddings C𝑘 \ S (𝑖−1)
+𝑘 with a probability propor-
+tional𝐺(x 𝑖 )to its minimum squared Euclidean distance to the set
+of already-selected exemplarsS (𝑖−1)
+𝑘 :
+𝐺(x 𝑖 )=
+minx𝑠 ∈ S(𝑖−1)
+𝑘
+||x 𝑖 −x 𝑠 || 2
+Í
+x𝑗 ∈ C𝑘 \S (𝑖−1)
+𝑘
+minx𝑠 ∈ S(𝑖−1)
+𝑘
+||x 𝑗 −x 𝑠 || 2 (14)
+This method is designed to maximize the diversity of S𝑘, ensuring
+broad coverage of the cluster’s semantic space.
+Mean Average Distance (MAD). The MAD strategy identifies ex-
+emplars from the cluster’s periphery by selecting those that are,
+11
+
+===== PAGE 12 =====
+Conference’17, July 2017, Washington, DC, USA Wang et al.
+Table 8: Evolution of𝑠 10 forC 10 on M-CID.
+Iteration Summary𝑠 10 for ClusterC 10
+1 What cleaning and disinfecting practices are effective in
+preventing the spread of COVID-19 on surfaces?
+2 How long does the coronavirus survive on various sur-
+faces and materials, and what cleaning practices are rec-
+ommended?
+3 What are the best cleaning practices and precautions to pre-
+vent COVID-19 transmission from surfaces and packages?
+Task:
+Create a strict one-to-one mapping from each 'Predefined Intent' to the 
+single most appropriate 'Cluster Summary'.
+Rules:
+- Every Predefined Intent must be mapped to exactly one Cluster 
+Summary.
+- A Cluster Summary can only be used for one mapping.
+- You must find the best possible pair for every intent, even if the match 
+is not perfect.
+Inputs:
+# Predefined Intent List: {known_labels_list}
+# Cluster Summaries to Map: {summaries_list}
+Output Format:
+Provide the mapping using the format 'Predefined Intent -> Cluster X'. 
+Output ONLY the mapping lines.
+Mapping:
+Figure 16: Prompt template for LLM-based mappings.
+on average, most dissimilar from other members of the cluster. We
+select the setS 𝑘 by maximizing the mean distance:
+S𝑘 =arg max
+S ⊂ C𝑘 ,| S |=| S𝑘 |
+∑︁
+x𝑖 ∈ S
+1
+|C𝑘 | −1
+∑︁
+x𝑗 ∈ C𝑘 ,𝑗≠𝑖
+||x 𝑖 −x 𝑗 ||(15)
+The theoretical justification is that these boundary points are crucial
+for defining the cluster’s extent and improving its separation from
+neighboring clusters.
+Maximal Marginal Relevance (MMR). MMR provides a formal
+framework for balancing relevance to the cluster’s central theme
+with the diversity of the selected exemplars. After an initial ex-
+emplar is chosen based on maximum similarity to the geometric
+centroid 𝝁𝑘, subsequent exemplars are selected iteratively to maxi-
+mize the following objective function:
+arg max
+x𝑗 ∈ C𝑘 \S𝑘
+
+cos(x 𝑗,𝝁 𝑘 ) −max
+x𝑠 ∈ S𝑘
+cos(x 𝑗,x 𝑠 )
+
+(16)
+This ensures that S𝑘 is composed of exemplars that are both highly
+representative and non-redundant.
+Nearest Neighbors (NN). This strategy selects the most central
+and prototypical instances of the cluster. The centrality 𝐶( x𝑖 ) of
+an embedding is defined as its cumulative similarity to all other
+embeddings within the cluster:
+𝐶(x 𝑖 )=
+∑︁
+x𝑗 ∈ C𝑘 ,𝑗≠𝑖
+cos(x𝑖,x 𝑗 )(17)
+The set S𝑘 is formed by the utterances corresponding to the em-
+beddings with the highest centrality scores. The premise is that
+the most central points are the most faithful representatives of the
+underlying intent.
+E Mapping Strategies for𝜋 𝑡
+Embedding-based Mapping. This approach matches the known
+seed centroids {𝝁 ∗
+𝑗 }𝑀
+𝑗=1 to the current semantic centroids{𝜽 𝑡
+𝑘 }𝐾
+𝑘=1 by
+solving the assignment problem that minimizes cosine dissimilarity,
+using the Hungarian algorithm:
+min
+𝜋𝑡
+𝑀∑︁
+𝑚=1
+
+1−cos(𝝁 ∗
+𝑗 ,𝜽 𝑡
+𝜋𝑡 (𝑗) )
+
+(18)
+LLM-based Mapping. This strategy employs the LLM to perform
+a direct semantic mapping between the known intent labelsY𝑘 and
+the generated cluster summaries {𝑠𝑡
+𝑘 }𝐾
+𝑘=1. As detailed in Fig. 16, the
+prompt 𝑝map is designed to constrain the LLM to behave like an
+optimal assignment algorithm to create a strict one-to-one mapping
+by enforcing rules that require every intent to be matched with a
+unique cluster summary. This process compels the LLM to find the
+best possible pairing for each intent:
+𝜋𝑡 =LLM
+
+𝑝map,Y𝑘,{𝑠 𝑡
+𝑘 }𝐾
+𝑘=1
+
+(19)
+F Case Studies
+F.1 Evolution of Semantic Centroids
+To understand howNILCiteratively refines the semantic under-
+standing of each cluster, we can dive into the evolution of the
+LLM-generated cluster summaries, which act as semantic centroids.
+Table 8 presents a case study from M-CID, tracking the summary
+𝑠10 forC 10 over 3 iterations.
+Initially, the cluster is summarized with a broad question about
+general cleaning practices. As the cluster assignments and embed-
+dings are refined, the summary evolves to become more specific
+and detailed. By Iteration 2, it narrows its focus to the survivabil-
+ity of the virus on surfaces. Finally, in Iteration 3, the summary
+crystallizes into a precise and actionable utterance about the “best
+practices and precautions” for preventing surface transmission. This
+progressive refinement demonstrates howNILC’s iterative process
+enhances the coherence and specificity of the discovered intents.
+F.2 Successful Refinement of Hard Samples
+To illustrate the utility of HSR, we present a qualitative example on
+StackOverflow. HSR clarifies ambiguous utterances by leveraging
+the LLM’s contextual understanding.
+For instance, the utterance𝑥𝑖 = “Confusion regarding laziness” is
+ambiguous. It was initially misclassified into a cluster about LINQ
+queries because “laziness” can relate to deferred execution, which is
+not the utterance’s core intent.NILCidentifies this high-uncertainty
+sample and provides the LLM with the context of its assigned and
+neighboring clusters, as detailed in Table 9. Note that the “True
+Cluster” is shown for illustrative purposes; the LLM only receives
+the “home” cluster and neighboring clusters as the context, not its
+ground-truth identity.
+The LLM analyzes the competing intents and, recognizing that
+“laziness” is a core concept in Haskell, rewrites the utterance into
+12
+
+===== PAGE 13 =====
+NILC : Discovering New Intents with LLM-assisted Clustering Conference’17, July 2017, Washington, DC, USA
+Table 11: Analysis of Semi-Supervised Mapping Strategies.
+Dataset Mapping Strategy NMI ARI ACC
+DBPedia Similarity-based 89.41 83.96 91.43
+LLM-based 89.36 84.19 91.57
+M-CID Similarity-based 81.49 70.56 83.09
+LLM-based 83.06 72.48 84.53
+StackOverflow Similarity-based 80.13 75.89 86.85
+LLM-based 80.53 76.47 87.18
+Table 12: Analysis of Representative Sampling Methods.
+Dataset Selection Strategy NMI ARI ACC
+DBPedia
+MMR 89.36 84.19 91.57
+MAD 89.99 84.88 92.00
+NN 88.90 83.81 91.43
+𝐾-Means++ 89.36 84.03 91.43
+M-CID
+MMR 83.06 72.48 84.53
+MAD 81.83 70.64 83.09
+NN 83.36 73.12 85.10
+K-Means++ 82.62 71.66 83.67
+StackOverflow
+MMR 80.53 76.47 87.18
+MAD 80.19 75.86 86.77
+NN 80.33 76.15 86.93
+𝐾-Means++ 80.28 76.16 86.95
+Table 9: An example of the HSR process for an ambiguous
+utterance on StackOverflow.
+Component Content
+Hard Sample (𝑥𝑖 ) Confusion regarding laziness
+Assigned Cluster
+(C4)
+Summary (𝑠4):What are the various techniques and
+best practices for effectively using LINQ to query and
+manipulate data, including handling distinct values,
+dynamic queries, joins, and return types?
+True Cluster (C6) Summary (𝑠6):What are some common challenges
+and best practices when working with Haskell, in-
+cluding syntax, error handling, and functional con-
+structs?
+LLM Task Given the context, analyze the best fit for the utter-
+ance and rewrite it to be an unambiguous exemplar
+of that theme.
+Refined Utter-
+ance ( ˜𝑥𝑖 )
+Understanding laziness in functional programming
+languages like Haskell
+Table 10: Comparison of mapping strategies on DBPedia.
+Mapping StrategySummary𝑠𝑘 for ClusterC𝑘 Mapped Known Intent
+Similarity-based
+C0: Books and Publications WrittenWork
+C1: Notable Individuals OfficeHolder
+C2: Plant Species Plant
+C3: Organisms Animal
+C4: Historic and Cultural InstitutionsBuilding
+C6: Historical Vehicles and VesselsMeanOfTransportation
+C8: Diverse Companies and OrganizationsCompany
+C9: Films Film
+C10: Geographical Features NaturalPlace
+C13: Professional Athlete Artist
+LLM-based
+C0: Literary Works WrittenWork
+C1: Notable Individuals OfficeHolder
+C2: Plant Species Plant
+C3: Organisms Animal
+C4: Historic and Cultural InstitutionsBuilding
+C5: Music Albums and CompilationsArtist
+C6: Historical Vehicles and VesselsMeanOfTransportation
+C8: Corporations and OrganizationsCompany
+C9: Films Film
+C10: Geographical Features NaturalPlace
+a clear and specific question. The new embedding ˜x𝑖 for the re-
+fined utterance has a much lower clustering cost and is confidently
+reassigned to the correct Haskell-related cluster. This case study
+demonstrates how HSR actively corrects the data manifold, improv-
+ing cluster cohesion and separation by resolving ambiguity.
+F.3 Comparison of Two Mapping Strategies
+To showcase the superiority of our LLM-based mapping approach
+over the traditional similarity-based method, we present a detailed
+comparison of the mappings generated for DBPedia, as shown in
+Table 10.
+While both methods successfully map many clusters, the similarity-
+based approach, which relies on cosine distance between centroids,
+makes a critical error. It incorrectly maps C13, summarized as “Pro-
+fessional Athlete”, to the known intent “Artist”. Although athletes
+can be metaphorically considered “artists” of sports, this is not the
+correct semantic relationship on DBPedia. This error underscores a
+fundamental limitation of relying purely on embedding similarity in
+a Euclidean space; such an approach is confined to geometric prox-
+imity and lacks the awareness of semantic context, possibly causing
+it to be misled by abstract or metaphorical connections that an LLM,
+with its richer world knowledge, can correctly disambiguate.
+In contrast, our LLM-based method leverages its world knowl-
+edge and reasoning capabilities. It correctly discerns that “Pro-
+fessional Athlete” does not fit the “Artist” category and instead
+makes the more semantically sound decision to map C5 (“Music Al-
+bums and Compilations”) to “Artist”. This leads to a more effective
+injection of semi-supervised signals, a more accurate must-links
+constraint relationship, and, ultimately, a more accurate final clus-
+tering.
+G Empirical Studies of Mapping and Sampling
+Strategies
+We further analyze the specific strategies used to represent clus-
+ters. Table 11 compares the LLM-based mapping strategy against a
+traditional similarity-based approach for semi-supervised NID. The
+LLM-based strategy consistently outperforms the similarity-based
+one, particularly on the M-CID dataset, where it yields a 1.92%
+improvement in ARI. This shows that LLMs can capture the seman-
+tic alignment between known intent labels and cluster summaries
+more effectively than simple embedding similarity. In Table 12, we
+analyze different representative sampling methods for generating
+cluster summaries. While all methods perform well, the MAD, NN,
+and MMR strategies show slight advantages on DBPedia, M-CID,
+and StackOverflow, respectively, suggesting that the optimal sam-
+pling strategy can be dataset-dependent.
+13
